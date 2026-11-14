@@ -1,0 +1,9 @@
+# Vercel must never upload local environment files or private key material.
+# .env.example is a safe template and is intentionally allowed.
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+.secrets
+.secrets.*

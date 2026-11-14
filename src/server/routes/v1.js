@@ -1,0 +1,467 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { Router } from 'express';
+import { generateTrace, inferTrace, selectExperiment, runBenchmarks } from '../../simulation/index.js';
+import { DatabaseOperationError } from '../../db/errors.js';
+import { normalizeImport, IMPORT_LIMITS } from '../observations.js';
+import { ApiError, RequestValidationError, ResourceNotFoundError } from '../errors.js';
+import { createAuthRouter } from './auth.js';
+import { performOneShotInspection, performControlledObservationRun } from '../inspection/inspector.js';
+import { generateClientPolicy } from '../../simulation/client-policy.js';
+import { simulatePolicy } from '../../simulation/policy-simulator.js';
+import {
+  API_LIMITS,
+  countSearchCandidates,
+  requireObject,
+  requireOnlyKeys,
+  requireTrace,
+  validateApiOperation,
+  validateSimulationRequest,
+} from '../validation.js';
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+function requireRepository(repository) {
+  if (!repository) throw new DatabaseOperationError();
+  return repository;
+}
+
+function fingerprint(trace) {
+  return createHash('sha256').update(JSON.stringify(trace)).digest('hex');
+}
+
+function validateId(value) {
+  if (!UUID_PATTERN.test(value)) throw new RequestValidationError('id must be a UUID');
+  return value;
+}
+
+function validateBenchmarkLimit(value) {
+  if (value === undefined) return 20;
+  if (typeof value !== 'string' || !/^[0-9]{1,3}$/.test(value)) throw new RequestValidationError('limit must be an integer from 1 through 100');
+  const limit = Number(value);
+  if (limit < 1 || limit > API_LIMITS.maxBenchmarkListLimit) throw new RequestValidationError('limit must be an integer from 1 through 100');
+  return limit;
+}
+
+function validateExperimentBody(body) {
+  requireObject(body, 'body');
+  requireOnlyKeys(body, ['trace', 'searchSpace', 'inferenceResult', 'options'], 'body');
+  if (!Object.hasOwn(body, 'trace')) throw new RequestValidationError('trace is required');
+  const hasSpace = Object.hasOwn(body, 'searchSpace');
+  const hasResult = Object.hasOwn(body, 'inferenceResult');
+  if (hasSpace === hasResult) throw new RequestValidationError('Provide exactly one of searchSpace or inferenceResult');
+  if (hasResult) {
+    requireObject(body.inferenceResult, 'inferenceResult');
+    requireOnlyKeys(body.inferenceResult, [
+      'observationCount', 'candidateCount', 'candidateRequestEvaluations', 'ranking', 'bestCandidates', 'ambiguity', 'limits',
+    ], 'inferenceResult');
+    if (!Array.isArray(body.inferenceResult.ranking)) throw new RequestValidationError('inferenceResult.ranking must be an array');
+  }
+  if (body.options !== undefined) {
+    requireObject(body.options, 'options');
+    requireOnlyKeys(body.options, [
+      'maxMismatchDelta', 'maxCandidates', 'maxSchedules', 'requestsPerSchedule', 'steadySpacingMs',
+      'boundaryEpsilonMs', 'maxCandidateRequestEvaluations', 'maxFollowUpDurationMs',
+    ], 'options');
+    for (const [field, maximum] of Object.entries({
+      maxCandidates: API_LIMITS.maxExperimentCandidates,
+      maxSchedules: API_LIMITS.maxExperimentSchedules,
+      requestsPerSchedule: API_LIMITS.maxExperimentRequestsPerSchedule,
+      maxCandidateRequestEvaluations: API_LIMITS.maxExperimentEvaluations,
+    })) {
+      if (body.options[field] !== undefined && body.options[field] > maximum) {
+        throw new RequestValidationError(`options.${field} cannot exceed ${maximum}`);
+      }
+    }
+  }
+}
+
+export function createV1Router({ repository, benchmarkRunner = runBenchmarks, authMiddleware, allowedOrigins = [], frontendOrigin = null, publicOrigin = null, emailService = null } = {}) {
+  const router = Router();
+
+  if (authMiddleware && repository) {
+    router.use('/auth', createAuthRouter({
+      repository,
+      authMiddleware,
+      allowedOrigins,
+      frontendOrigin,
+      publicOrigin,
+      emailService,
+    }));
+  }
+
+  const requireUser = authMiddleware ? authMiddleware.requireAuth : (req, _res, next) => {
+    if (!req.user) {
+      return next(new ApiError(401, 'UNAUTHORIZED', 'Authentication required to access this resource'));
+    }
+    next();
+  };
+
+  router.get('/health', (_request, response) => {
+    response.json({ status: 'ok' });
+  });
+
+  router.get('/ready', async (_request, response) => {
+    const ready = await requireRepository(repository).checkReady();
+    response.json({ status: ready ? 'ready' : 'not_ready' });
+  });
+
+  // --- API Profiles (Private & User-Isolated) ---
+  router.post('/api-profiles', requireUser, async (request, response) => {
+    requireObject(request.body, 'body');
+    const allowedKeys = ['name', 'baseUrl', 'notes', 'authAck'];
+    const extra = Object.keys(request.body).filter((key) => !allowedKeys.includes(key));
+    if (extra.length > 0) throw new RequestValidationError(`body contains unsupported field(s): ${extra.join(', ')}`);
+    const { name, baseUrl = null, notes = null, authAck = false } = request.body;
+    if (typeof name !== 'string' || !name.trim() || name.trim().length > 120) throw new RequestValidationError('name must contain 1 through 120 characters');
+    if (baseUrl !== null && (typeof baseUrl !== 'string' || baseUrl.length > 2048)) throw new RequestValidationError('baseUrl must be text up to 2048 characters');
+    if (notes !== null && (typeof notes !== 'string' || notes.length > 2000)) throw new RequestValidationError('notes must be text up to 2000 characters');
+    if (baseUrl) {
+      let parsed;
+      try { parsed = new URL(baseUrl); } catch { throw new RequestValidationError('baseUrl must be an absolute HTTP or HTTPS URL'); }
+      if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password || parsed.search || parsed.hash) throw new RequestValidationError('baseUrl must not contain credentials, query parameters, or fragments');
+    }
+    if (notes && /\b(?:Bearer\s+[A-Za-z0-9._~+/-]+=*|(?:authorization|cookie|set-cookie|api[_-]?key|access[_-]?token)\s*[:=]\s*\S+)/i.test(notes)) throw new RequestValidationError('notes must not contain credentials or secret values');
+    const profile = await requireRepository(repository).createApiProfile({
+      id: randomUUID(),
+      userId: request.user.id,
+      name: name.trim(),
+      baseUrl,
+      notes,
+      authAck: Boolean(authAck),
+    });
+    response.status(201).json(profile);
+  });
+
+  router.get('/api-profiles', requireUser, async (request, response) => {
+    const items = await requireRepository(repository).listApiProfiles({ userId: request.user.id });
+    response.json({ items });
+  });
+
+  router.get('/api-profiles/:id', requireUser, async (request, response) => {
+    const id = validateId(request.params.id);
+    const profile = await requireRepository(repository).getApiProfile(id);
+    if (!profile || profile.userId !== request.user.id) {
+      throw new ResourceNotFoundError();
+    }
+    const imports = await requireRepository(repository).listObservationImports(profile.id);
+    const inspections = repository.listInspectionSnapshots ? await repository.listInspectionSnapshots(profile.id) : [];
+    response.json({ ...profile, imports, inspections });
+  });
+
+  router.delete('/api-profiles/:id', requireUser, async (request, response) => {
+    const id = validateId(request.params.id);
+    const profile = await requireRepository(repository).getApiProfile(id);
+    if (!profile || profile.userId !== request.user.id) {
+      throw new ResourceNotFoundError();
+    }
+    await requireRepository(repository).deleteApiProfile(id, { userId: request.user.id });
+    response.json({ success: true, message: 'API Profile deleted successfully' });
+  });
+
+  router.post('/api-profiles/:id/inspect', requireUser, async (request, response) => {
+    const id = validateId(request.params.id);
+    const profile = await requireRepository(repository).getApiProfile(id);
+    if (!profile || profile.userId !== request.user.id) {
+      throw new ResourceNotFoundError();
+    }
+    const authAck = request.body?.authAck ?? profile.auth_ack;
+    if (!authAck) {
+      throw new ApiError(400, 'AUTHORIZATION_ACK_REQUIRED', 'Operator authorization acknowledgement is required before inspection');
+    }
+    if (!profile.base_url) {
+      throw new ApiError(400, 'NO_BASE_URL', 'Profile does not have a registered base URL to inspect');
+    }
+    const snapshot = await performOneShotInspection(requireRepository(repository), {
+      profileId: id,
+      userId: request.user.id,
+      targetUrl: profile.base_url,
+      authAck,
+    });
+    response.status(201).json(snapshot);
+  });
+
+  router.post('/api-profiles/:id/observe', requireUser, async (request, response) => {
+    const id = validateId(request.params.id);
+    const profile = await requireRepository(repository).getApiProfile(id);
+    if (!profile || profile.userId !== request.user.id) {
+      throw new ResourceNotFoundError();
+    }
+    const authAck = request.body?.authAck ?? profile.auth_ack;
+    if (!authAck) {
+      throw new ApiError(400, 'AUTHORIZATION_ACK_REQUIRED', 'Operator authorization acknowledgement is required before observation run');
+    }
+    if (!profile.base_url) {
+      throw new ApiError(400, 'NO_BASE_URL', 'Profile does not have a registered base URL to observe');
+    }
+    const result = await performControlledObservationRun(requireRepository(repository), {
+      profileId: id,
+      userId: request.user.id,
+      targetUrl: profile.base_url,
+      authAck,
+      requestCount: request.body?.requestCount ?? 5,
+      interArrivalMs: request.body?.interArrivalMs ?? 2000,
+    });
+    response.status(201).json(result);
+  });
+
+  router.get('/api-profiles/:id/inspections', requireUser, async (request, response) => {
+    const id = validateId(request.params.id);
+    const profile = await requireRepository(repository).getApiProfile(id);
+    if (!profile || profile.userId !== request.user.id) {
+      throw new ResourceNotFoundError();
+    }
+    const snapshots = repository.listInspectionSnapshots ? await repository.listInspectionSnapshots(id) : [];
+    response.json({ items: snapshots });
+  });
+
+  router.post('/api-profiles/:id/policy', requireUser, async (request, response) => {
+    const id = validateId(request.params.id);
+    const profile = await requireRepository(repository).getApiProfile(id);
+    if (!profile || profile.userId !== request.user.id) {
+      throw new ResourceNotFoundError();
+    }
+    const snapshots = repository.listInspectionSnapshots ? await repository.listInspectionSnapshots(id) : [];
+    const latestSnapshot = snapshots[0] ?? null;
+    const inferenceResult = request.body?.inferenceResult ?? null;
+    const policy = generateClientPolicy({
+      profile,
+      inferenceResult,
+      latestSnapshot,
+    });
+    if (repository.saveClientPolicy) {
+      await repository.saveClientPolicy({
+        id: randomUUID(),
+        profileId: id,
+        userId: request.user.id,
+        recommendations: policy.recommendations,
+        exportJson: policy.exportJson,
+        markdownReport: policy.markdownReport,
+      });
+    }
+    response.status(201).json(policy);
+  });
+
+  router.get('/api-profiles/:id/policy', requireUser, async (request, response) => {
+    const id = validateId(request.params.id);
+    const profile = await requireRepository(repository).getApiProfile(id);
+    if (!profile || profile.userId !== request.user.id) {
+      throw new ResourceNotFoundError();
+    }
+    const policy = repository.getClientPolicy ? await repository.getClientPolicy(id) : null;
+    if (!policy) throw new ResourceNotFoundError();
+    response.json(policy);
+  });
+
+  router.post('/api-profiles/:id/simulate-policy', requireUser, async (request, response) => {
+    const id = validateId(request.params.id);
+    const profile = await requireRepository(repository).getApiProfile(id);
+    if (!profile || profile.userId !== request.user.id) {
+      throw new ResourceNotFoundError();
+    }
+    const { model, parameters, policy, workload } = request.body ?? {};
+    const simulation = simulatePolicy({
+      model: model ?? 'fixed-window',
+      parameters: parameters ?? { limit: 10, windowMs: 1000 },
+      policy: policy ?? {},
+      workload: workload ?? { count: 30 },
+    });
+    response.json(simulation);
+  });
+
+  router.post('/api-profiles/compare', requireUser, async (request, response) => {
+    const { profileIdA, profileIdB } = request.body ?? {};
+    if (!profileIdA || !profileIdB) {
+      throw new RequestValidationError('profileIdA and profileIdB are required for comparison');
+    }
+    const repo = requireRepository(repository);
+    const [profileA, profileB] = await Promise.all([
+      repo.getApiProfile(validateId(profileIdA)),
+      repo.getApiProfile(validateId(profileIdB)),
+    ]);
+    if (!profileA || !profileB) throw new ResourceNotFoundError('One or both profiles not found');
+    if (profileA.userId !== request.user.id || profileB.userId !== request.user.id) {
+      throw new ResourceNotFoundError('One or both profiles not found');
+    }
+    const [importsA, importsB, snapshotsA, snapshotsB, policyA, policyB] = await Promise.all([
+      repo.listObservationImports(profileIdA),
+      repo.listObservationImports(profileIdB),
+      repo.listInspectionSnapshots ? repo.listInspectionSnapshots(profileIdA) : Promise.resolve([]),
+      repo.listInspectionSnapshots ? repo.listInspectionSnapshots(profileIdB) : Promise.resolve([]),
+      repo.getClientPolicy ? repo.getClientPolicy(profileIdA) : Promise.resolve(null),
+      repo.getClientPolicy ? repo.getClientPolicy(profileIdB) : Promise.resolve(null),
+    ]);
+    response.json({
+      profileA: {
+        profile: profileA,
+        latestSnapshot: snapshotsA[0] ?? null,
+        importCount: importsA.length,
+        policy: policyA ?? null,
+      },
+      profileB: {
+        profile: profileB,
+        latestSnapshot: snapshotsB[0] ?? null,
+        importCount: importsB.length,
+        policy: policyB ?? null,
+      },
+    });
+  });
+
+  router.post('/api-profiles/:id/imports', requireUser, async (request, response) => {
+    const profileId = validateId(request.params.id);
+    const profile = await requireRepository(repository).getApiProfile(profileId);
+    if (!profile || profile.userId !== request.user.id) throw new ResourceNotFoundError();
+    requireObject(request.body, 'body');
+    requireOnlyKeys(request.body, ['format', 'content', 'mapping', 'statusMapping'], 'body');
+    if (!['csv', 'json'].includes(request.body.format)) throw new RequestValidationError('format must be csv or json');
+    const imported = normalizeImport(request.body.content, { format: request.body.format, mapping: request.body.mapping, statusMapping: request.body.statusMapping });
+    requireTrace(imported.trace, API_LIMITS.maxInferenceObservations);
+    const record = await requireRepository(repository).createObservationImport({ id: randomUUID(), profileId, format: request.body.format, ...imported });
+    response.status(201).json({ ...record, trace: imported.trace, records: imported.records, safety: { maxBytes: IMPORT_LIMITS.maxBytes, maxRecords: IMPORT_LIMITS.maxRecords, registeredUrlContacted: false } });
+  });
+
+  router.post('/api-profiles/:id/import-preview', requireUser, async (request, response) => {
+    const profileId = validateId(request.params.id);
+    const profile = await requireRepository(repository).getApiProfile(profileId);
+    if (!profile || profile.userId !== request.user.id) throw new ResourceNotFoundError();
+    requireObject(request.body, 'body');
+    requireOnlyKeys(request.body, ['format', 'content', 'mapping', 'statusMapping'], 'body');
+    if (!['csv', 'json'].includes(request.body.format)) throw new RequestValidationError('format must be csv or json');
+    const imported = normalizeImport(request.body.content, { format: request.body.format, mapping: request.body.mapping, statusMapping: request.body.statusMapping });
+    requireTrace(imported.trace, API_LIMITS.maxInferenceObservations);
+    response.json({ ...imported, safety: { registeredUrlContacted: false } });
+  });
+
+  router.get('/observation-imports/:id', requireUser, async (request, response) => {
+    const imported = await requireRepository(repository).getObservationImport(validateId(request.params.id));
+    if (!imported) throw new ResourceNotFoundError();
+    const profile = await requireRepository(repository).getApiProfile(imported.profile_id);
+    if (!profile || profile.userId !== request.user.id) throw new ResourceNotFoundError();
+    response.json(imported);
+  });
+
+  router.post('/simulations', async (request, response) => {
+    validateSimulationRequest(request.body);
+    const trace = validateApiOperation(() => generateTrace(request.body));
+    const id = randomUUID();
+    const stored = await requireRepository(repository).createSimulation({
+      id,
+      model: request.body.model,
+      parameters: request.body.parameters,
+      trace,
+    });
+    response.status(201).json({ id: stored.id, createdAt: stored.createdAt, configuration: {
+      model: request.body.model,
+      parameters: request.body.parameters,
+    }, trace });
+  });
+
+  router.post('/inference', async (request, response) => {
+    requireObject(request.body, 'body');
+    requireOnlyKeys(request.body, ['trace', 'searchSpace'], 'body');
+    requireTrace(request.body.trace, API_LIMITS.maxInferenceObservations);
+    const candidateCount = countSearchCandidates(request.body.searchSpace, API_LIMITS.maxInferenceCandidates);
+    if (candidateCount * request.body.trace.observations.length > API_LIMITS.maxInferenceEvaluations) {
+      throw new RequestValidationError(`Inference exceeds ${API_LIMITS.maxInferenceEvaluations} candidate-request evaluations`);
+    }
+    const result = validateApiOperation(() => inferTrace({
+      trace: request.body.trace,
+      searchSpace: request.body.searchSpace,
+      limits: {
+        maxCandidates: API_LIMITS.maxInferenceCandidates,
+        maxResultCandidates: API_LIMITS.maxInferenceCandidates,
+        maxObservations: API_LIMITS.maxInferenceObservations,
+        maxCandidateRequestEvaluations: API_LIMITS.maxInferenceEvaluations,
+        maxPredictedOutcomes: API_LIMITS.maxInferenceEvaluations,
+      },
+    }));
+    const stored = await requireRepository(repository).createInference({
+      id: randomUUID(),
+      traceHash: fingerprint(request.body.trace),
+      candidateCount: result.candidateCount,
+      evaluationCount: result.candidateRequestEvaluations,
+      result,
+    });
+    response.status(201).json({ ...stored, traceHash: fingerprint(request.body.trace), result });
+  });
+
+  router.post('/experiments', async (request, response) => {
+    validateExperimentBody(request.body);
+    requireTrace(request.body.trace, API_LIMITS.maxInferenceObservations);
+    if (request.body.searchSpace) countSearchCandidates(request.body.searchSpace, API_LIMITS.maxExperimentCandidates);
+    if (request.body.inferenceResult?.ranking.length > API_LIMITS.maxExperimentCandidates) {
+      throw new RequestValidationError(`inferenceResult.ranking cannot exceed ${API_LIMITS.maxExperimentCandidates} candidates`);
+    }
+    const defaults = {
+      maxCandidates: API_LIMITS.maxExperimentCandidates,
+      maxSchedules: API_LIMITS.maxExperimentSchedules,
+      requestsPerSchedule: 4,
+      maxCandidateRequestEvaluations: API_LIMITS.maxExperimentEvaluations,
+    };
+    const result = validateApiOperation(() => selectExperiment({
+      trace: request.body.trace,
+      ...(request.body.searchSpace ? { searchSpace: request.body.searchSpace } : { inferenceResult: request.body.inferenceResult }),
+      options: { ...defaults, ...request.body.options },
+    }));
+    const stored = await requireRepository(repository).createExperiment({
+      id: randomUUID(),
+      traceHash: fingerprint(request.body.trace),
+      candidateCount: result.candidateCount,
+      evaluationCount: result.candidateRequestEvaluations,
+      result,
+    });
+    response.status(201).json({ ...stored, traceHash: fingerprint(request.body.trace), result });
+  });
+
+  router.post('/benchmarks', async (request, response) => {
+    if (request.body !== undefined) {
+      requireObject(request.body, 'body');
+      requireOnlyKeys(request.body, [], 'body');
+    }
+    const result = await benchmarkRunner();
+    const stored = await requireRepository(repository).createBenchmark({
+      id: randomUUID(),
+      seed: result.seed,
+      summary: result.summary,
+      trialCount: result.summary.trialCount,
+    });
+    response.status(201).json({ ...stored, result });
+  });
+
+  router.get('/benchmarks', async (request, response) => {
+    const queryKeys = Object.keys(request.query);
+    if (queryKeys.some((key) => key !== 'limit')) throw new RequestValidationError('Only the limit query parameter is supported');
+    const limit = validateBenchmarkLimit(request.query.limit);
+    const items = await requireRepository(repository).listBenchmarks(limit);
+    response.json({ items, limit });
+  });
+
+  router.get('/simulations/:id', async (request, response) => {
+    const record = await requireRepository(repository).getSimulation(validateId(request.params.id));
+    if (!record) throw new ResourceNotFoundError();
+    response.json(record);
+  });
+
+  router.get('/inference/:id', async (request, response) => {
+    const record = await requireRepository(repository).getInference(validateId(request.params.id));
+    if (!record) throw new ResourceNotFoundError();
+    response.json(record);
+  });
+
+  router.get('/experiments/:id', async (request, response) => {
+    const record = await requireRepository(repository).getExperiment(validateId(request.params.id));
+    if (!record) throw new ResourceNotFoundError();
+    response.json(record);
+  });
+
+  router.get('/benchmarks/:id', async (request, response) => {
+    const record = await requireRepository(repository).getBenchmark(validateId(request.params.id));
+    if (!record) throw new ResourceNotFoundError();
+    response.json(record);
+  });
+
+  router.use((_request, _response, next) => {
+    next(new ApiError(404, 'NOT_FOUND', 'Route not found'));
+  });
+
+  return router;
+}

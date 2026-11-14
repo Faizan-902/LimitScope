@@ -1,0 +1,300 @@
+import { useState, useEffect, useCallback } from 'react';
+import { api } from '../api/client.js';
+
+export default function InspectPage({
+  user,
+  profiles = [],
+  activeProfileId,
+  onSelectProfile,
+  onAnalyzeTrace,
+  onNavigate,
+  onShowAuth,
+}) {
+  const [selectedId, setSelectedId] = useState(activeProfileId ?? profiles[0]?.id ?? '');
+  const [profileData, setProfileData] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [authAck, setAuthAck] = useState(false);
+  const [inspecting, setInspecting] = useState(false);
+  const [observing, setObserving] = useState(false);
+  const [obsCount, setObsCount] = useState(5);
+  const [obsInterval, setObsInterval] = useState(2000);
+  const [latestSnapshot, setLatestSnapshot] = useState(null);
+  const [latestObsResult, setLatestObsResult] = useState(null);
+  const [error, setError] = useState(null);
+
+  const loadProfile = useCallback(async (id) => {
+    if (!id) return;
+    setLoading(true);
+    setError(null);
+    try {
+      const data = await api.getApiProfile(id);
+      setProfileData(data);
+      setAuthAck(Boolean(data?.profile?.auth_ack ?? data?.auth_ack ?? data?.profile?.authAck ?? data?.authAck));
+      if (data.inspections && data.inspections.length > 0) {
+        setLatestSnapshot(data.inspections[0]);
+      }
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (selectedId) loadProfile(selectedId);
+  }, [selectedId, loadProfile]);
+
+  async function handleOneShotInspect() {
+    if (!selectedId) return;
+    setInspecting(true);
+    setError(null);
+    try {
+      const snapshot = await api.inspectProfile(selectedId, { authAck: true });
+      setLatestSnapshot(snapshot);
+      await loadProfile(selectedId);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setInspecting(false);
+    }
+  }
+
+  async function handleControlledObserve() {
+    if (!selectedId) return;
+    setObserving(true);
+    setError(null);
+    try {
+      const result = await api.observeProfile(selectedId, {
+        authAck: true,
+        requestCount: obsCount,
+        interArrivalMs: obsInterval,
+      });
+      setLatestObsResult(result);
+      await loadProfile(selectedId);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setObserving(false);
+    }
+  }
+
+  const profile = (profileData?.profile ?? (profileData?.id ? profileData : null)) ?? profiles.find((p) => p.id === selectedId);
+  const targetUrl = profile?.base_url ?? profile?.baseUrl ?? null;
+
+  return (
+    <div className="workspace-view">
+      <div className="workspace-header">
+        <h1>Inspect API Rate Limits</h1>
+        <p>Inspect reported rate-limit headers with single read-only requests or run controlled observation schedules.</p>
+      </div>
+
+      {error && (
+        <div className="notice notice-error" role="alert">
+          {error}
+        </div>
+      )}
+
+      {profiles.length === 0 ? (
+        <div className="panel empty-state">
+          <span className="empty-mark" aria-hidden="true">⌕</span>
+          <h3>No API Profiles Registered Yet</h3>
+          <p>
+            {user
+              ? 'Register an API profile with its target HTTPS endpoint to inspect live rate-limit headers with single read-only requests.'
+              : 'Sign in to register an API profile and inspect live rate-limit headers with single read-only requests.'}
+          </p>
+          <div style={{ marginTop: '16px', display: 'flex', gap: '8px', justifyContent: 'center', flexWrap: 'wrap' }}>
+            {!user && onShowAuth && (
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={onShowAuth}
+              >
+                Sign In / Sign Up →
+              </button>
+            )}
+            {onNavigate && (
+              <button
+                type="button"
+                className={user ? 'btn-primary' : 'btn-secondary'}
+                onClick={() => onNavigate('observations')}
+              >
+                Register an API Profile →
+              </button>
+            )}
+          </div>
+        </div>
+      ) : (
+        <>
+          <div className="panel profile-selector-panel">
+            <div className="form-row">
+              <div className="form-group" style={{ flex: 1 }}>
+                <label htmlFor="inspect-profile-select">Select Registered API Profile</label>
+                <select
+                  id="inspect-profile-select"
+                  value={selectedId}
+                  onChange={(e) => {
+                    setSelectedId(e.target.value);
+                    if (onSelectProfile) onSelectProfile(e.target.value);
+                  }}
+                  disabled={loading || inspecting || observing}
+                >
+                  {profiles.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name} ({p.base_url ?? 'No URL'})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            {profile && (
+              <div className="profile-metadata-summary">
+                <div><strong>Endpoint:</strong> <code>{targetUrl ?? 'None specified'}</code></div>
+                <div><strong>Notes:</strong> {profile.notes ?? 'None'}</div>
+              </div>
+            )}
+          </div>
+
+          {!targetUrl ? (
+            <div className="notice notice-info">
+              This profile has no target HTTPS URL registered. You can add one in the API observations workspace or use manual CSV/JSON observation import.
+            </div>
+          ) : (
+            <div className="inspection-actions-grid">
+          {/* One-Shot Inspection Card */}
+          <div className="panel inspect-card">
+            <h3>One-Shot Inspection</h3>
+            <p className="card-subtext">Sends exactly 1 read-only request to extract authoritative rate-limit headers.</p>
+
+            <div className="form-group checkbox-group">
+              <label>
+                <input
+                  type="checkbox"
+                  checked={authAck}
+                  onChange={(e) => setAuthAck(e.target.checked)}
+                />
+                I confirm I am authorized to inspect this endpoint for rate-limit analysis.
+              </label>
+            </div>
+
+            <button
+              type="button"
+              className="btn-primary"
+              onClick={handleOneShotInspect}
+              disabled={!authAck || inspecting || observing}
+            >
+              {inspecting ? 'Inspecting...' : 'Run One-Shot Inspection'}
+            </button>
+
+            {latestSnapshot && (
+              <div className="snapshot-result-box">
+                <h4>Latest Inspection Snapshot</h4>
+                <div className="snapshot-meta">
+                  <span className={`status-pill status-${latestSnapshot.httpStatus === 200 ? 'ok' : 'warn'}`}>
+                    HTTP {latestSnapshot.httpStatus}
+                  </span>
+                  <span>{latestSnapshot.durationMs}ms</span>
+                  <span>{new Date(latestSnapshot.createdAt).toLocaleTimeString()}</span>
+                </div>
+
+                <div className="header-badges">
+                  <div className="header-badge">
+                    <span className="badge-label">Limit</span>
+                    <span className="badge-value">{latestSnapshot.extractedLimits?.limit ?? 'N/A'}</span>
+                  </div>
+                  <div className="header-badge">
+                    <span className="badge-label">Remaining</span>
+                    <span className="badge-value">{latestSnapshot.extractedLimits?.remaining ?? 'N/A'}</span>
+                  </div>
+                  <div className="header-badge">
+                    <span className="badge-label">Reset In</span>
+                    <span className="badge-value">
+                      {latestSnapshot.extractedLimits?.resetSeconds ? `${latestSnapshot.extractedLimits.resetSeconds}s` : 'N/A'}
+                    </span>
+                  </div>
+                  <div className="header-badge">
+                    <span className="badge-label">Retry-After</span>
+                    <span className="badge-value">
+                      {latestSnapshot.extractedLimits?.retryAfterSeconds ? `${latestSnapshot.extractedLimits.retryAfterSeconds}s` : 'None'}
+                    </span>
+                  </div>
+                </div>
+
+                <details className="raw-headers-details">
+                  <summary>View allowlisted response headers</summary>
+                  <pre>{JSON.stringify(latestSnapshot.rateLimitHeaders, null, 2)}</pre>
+                </details>
+              </div>
+            )}
+          </div>
+
+          {/* Controlled Observation Run Card */}
+          <div className="panel observe-card">
+            <h3>Controlled Observation Run</h3>
+            <p className="card-subtext">Collects a bounded sequence of observations to observe limiter transitions.</p>
+
+            <div className="form-row">
+              <div className="form-group">
+                <label htmlFor="obs-count">Request Count (2 - 25)</label>
+                <input
+                  id="obs-count"
+                  type="number"
+                  min={2}
+                  max={25}
+                  value={obsCount}
+                  onChange={(e) => setObsCount(Math.max(2, Math.min(25, Number(e.target.value))))}
+                  disabled={observing}
+                />
+              </div>
+              <div className="form-group">
+                <label htmlFor="obs-interval">Interval (ms, min 2000)</label>
+                <input
+                  id="obs-interval"
+                  type="number"
+                  min={2000}
+                  step={500}
+                  value={obsInterval}
+                  onChange={(e) => setObsInterval(Math.max(2000, Number(e.target.value)))}
+                  disabled={observing}
+                />
+              </div>
+            </div>
+
+            <div className="budget-notice">
+              <strong>Anti-DDoS Safety:</strong> Max 1 observation run active globally. Automatically halts on HTTP 429, quota exhaustion, 401/403, or unexpected redirect.
+            </div>
+
+            <button
+              type="button"
+              className="btn-accent"
+              onClick={handleControlledObserve}
+              disabled={!authAck || inspecting || observing}
+            >
+              {observing ? 'Collecting Observations...' : `Run Observation (${obsCount} requests)`}
+            </button>
+
+            {latestObsResult && (
+              <div className="obs-result-box">
+                <h4>Observation Run Complete</h4>
+                <p><strong>Stop Reason:</strong> {latestObsResult.stopReason}</p>
+                <p><strong>Observations Collected:</strong> {latestObsResult.observationCount}</p>
+                {onAnalyzeTrace && (
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    onClick={() => onAnalyzeTrace(latestObsResult.trace)}
+                  >
+                    Analyze Plausible Algorithms in Analysis Workspace →
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+        </>
+      )}
+    </div>
+  );
+}

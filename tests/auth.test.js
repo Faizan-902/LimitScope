@@ -1,0 +1,476 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { randomUUID } from 'node:crypto';
+import { createServer } from 'node:http';
+import express from 'express';
+import cookieParser from 'cookie-parser';
+import { getPrismaClient, disconnectPrisma } from '../src/db/prisma.js';
+import { createRepositories } from '../src/db/repositories.js';
+import { createAuthMiddleware } from '../src/server/auth/middleware.js';
+import { createSharedRateLimitStore } from '../src/server/auth/rate-limit-store.js';
+import { createAuthRouter } from '../src/server/routes/auth.js';
+import { hashPassword, verifyPassword, validatePassword } from '../src/server/auth/password.js';
+import { getSentMailLog, clearSentMailLog } from '../src/server/auth/email.js';
+import { requireTestDatabase } from './support/test-database.js';
+
+test('Authentication: Password hashing and validation with Argon2id', async () => {
+  assert.throws(() => validatePassword('short'), /at least 8 characters/);
+  assert.throws(() => validatePassword('        '), /cannot be only whitespace/);
+
+  const hash = await hashPassword('CorrectHorseBatteryStaple123!');
+  assert.ok(hash.startsWith('$argon2id$'));
+  assert.equal(await verifyPassword(hash, 'CorrectHorseBatteryStaple123!'), true);
+  assert.equal(await verifyPassword(hash, 'WrongPassword'), false);
+});
+
+async function withAuthServer(repository, run, { rateLimitStore, emailService } = {}) {
+  const authMiddleware = createAuthMiddleware(repository, rateLimitStore ? { rateLimitStore } : {});
+  const router = createAuthRouter({
+    repository,
+    authMiddleware,
+    ...(emailService ? { emailService } : {}),
+  });
+
+  const app = express();
+  app.use(express.json());
+  app.use(cookieParser());
+  app.use(authMiddleware.authenticate);
+  // Mirror the production mount so session-cookie writes are CSRF-checked.
+  app.use('/api/v1', authMiddleware.verifyCsrf);
+  app.use('/api/v1/auth', router);
+
+  // Protected test route requiring authentication
+  app.get('/api/v1/protected', authMiddleware.requireAuth, (req, res) => {
+    res.json({ secret: 'authorized', userId: req.user.id });
+  });
+  app.use((err, _req, res, _next) => {
+    res.status(err.status ?? 500).json({ error: { code: err.code ?? 'INTERNAL_ERROR', message: err.message } });
+  });
+
+  const server = createServer(app);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}/api/v1`;
+
+  try {
+    await run(base);
+  } finally {
+    await new Promise((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+  }
+}
+
+test('Authentication: malformed credentials return 400, never 500', async () => {
+  await withAuthServer({}, async (base) => {
+    const post = (path, body) => fetch(`${base}${path}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+
+    const badEmail = await post('/auth/signin', { email: 'user@localhost', password: 'whatever' });
+    assert.equal(badEmail.status, 400);
+    assert.equal((await badEmail.json()).error.code, 'INVALID_EMAIL');
+
+    const nonStringEmail = await post('/auth/signin', { email: 42, password: 'whatever' });
+    assert.equal(nonStringEmail.status, 400);
+    assert.equal((await nonStringEmail.json()).error.code, 'INVALID_EMAIL');
+
+    const weakPassword = await post('/auth/signup', { email: 'valid@example.test', password: 'short' });
+    assert.equal(weakPassword.status, 400);
+    assert.equal((await weakPassword.json()).error.code, 'INVALID_PASSWORD');
+
+    const nonStringToken = await post('/auth/reset-password', { token: 123, password: 'LongEnoughPassword123!' });
+    assert.equal(nonStringToken.status, 400);
+    assert.equal((await nonStringToken.json()).error.code, 'INVALID_TOKEN');
+  });
+});
+
+test('Authentication: verification and reset endpoints use distinct shared-limit keys', async () => {
+  const keys = [];
+  const rateLimitStore = {
+    async consume(key) {
+      keys.push(key);
+      return { allowed: true };
+    },
+  };
+
+  await withAuthServer({}, async (base) => {
+    const post = (path) => fetch(`${base}${path}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+    });
+    await post('/auth/verify-email');
+    await post('/auth/resend-verification');
+    await post('/auth/reset-password');
+  }, { rateLimitStore });
+
+  assert.equal(keys.length, 3);
+  assert.match(keys[0], /^auth:verify_email:/);
+  assert.match(keys[1], /^auth:resend_verification:/);
+  assert.match(keys[2], /^auth:reset_password:/);
+  assert.equal(new Set(keys).size, 3, 'endpoints with different limits must not share a budget');
+});
+
+test('Authentication: End-to-end signup, signin, verify email, reset password and sessions', async (t) => {
+  if (!requireTestDatabase(t)) return;
+
+  const prisma = getPrismaClient();
+  const repository = createRepositories(prisma);
+
+  const testEmail = `test-${randomUUID()}@example.test`;
+  const initialPassword = 'InitialSecurePassword123!';
+  let createdUserId;
+
+  try {
+    await withAuthServer(repository, async (base) => {
+      clearSentMailLog();
+
+      // 1. Sign Up
+      const signupRes = await fetch(`${base}/auth/signup`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ email: testEmail, password: initialPassword }),
+      });
+      assert.equal(signupRes.status, 201);
+      const signupData = await signupRes.json();
+      assert.equal(signupData.user.email, testEmail);
+      assert.equal(signupData.user.emailVerified, false);
+      assert.ok(signupData.csrfToken);
+      createdUserId = signupData.user.id;
+
+      const rawSetCookie = signupRes.headers.get('set-cookie');
+      assert.ok(rawSetCookie && rawSetCookie.includes('limitscope_session'));
+      const sessionCookie = rawSetCookie.match(/limitscope_session=([^;]+)/)[1];
+      const csrfCookie = rawSetCookie.match(/limitscope_csrf=([^;]+)/)[1];
+      assert.equal(signupData.csrfToken, csrfCookie);
+
+      // Verification email sent
+      const mailLog = getSentMailLog();
+      assert.ok(mailLog.some((m) => m.to === testEmail && m.subject.includes('Verify your LimitScope account')));
+
+      // 2. Access protected route with session cookie
+      const protectedRes = await fetch(`${base}/protected`, {
+        headers: { cookie: `limitscope_session=${sessionCookie}` },
+      });
+      assert.equal(protectedRes.status, 200);
+      const protectedData = await protectedRes.json();
+      assert.equal(protectedData.userId, createdUserId);
+
+      // 3. Unauthenticated access rejected
+      const unauthRes = await fetch(`${base}/protected`);
+      assert.equal(unauthRes.status, 401);
+
+      // 4. Duplicate signup rejected
+      const duplicateRes = await fetch(`${base}/auth/signup`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ email: testEmail, password: 'AnotherPassword123!' }),
+      });
+      assert.equal(duplicateRes.status, 409);
+
+      // 5. Sign Out requires the double-submit CSRF token, then revokes session
+      const missingCsrf = await fetch(`${base}/auth/signout`, {
+        method: 'POST',
+        headers: { cookie: `limitscope_session=${sessionCookie}; limitscope_csrf=${csrfCookie}` },
+      });
+      assert.equal(missingCsrf.status, 403);
+      assert.equal((await missingCsrf.json()).error.code, 'CSRF_TOKEN_INVALID');
+
+      const signoutRes = await fetch(`${base}/auth/signout`, {
+        method: 'POST',
+        headers: {
+          cookie: `limitscope_session=${sessionCookie}; limitscope_csrf=${csrfCookie}`,
+          'x-csrf-token': csrfCookie,
+        },
+      });
+      assert.equal(signoutRes.status, 200);
+
+      // Revoked session cannot access protected route
+      const postSignoutCheck = await fetch(`${base}/protected`, {
+        headers: { cookie: `limitscope_session=${sessionCookie}` },
+      });
+      assert.equal(postSignoutCheck.status, 401);
+
+      // 6. Sign In
+      const signinRes = await fetch(`${base}/auth/signin`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ email: testEmail, password: initialPassword }),
+      });
+      assert.equal(signinRes.status, 200);
+      const signinData = await signinRes.json();
+      assert.equal(signinData.user.id, createdUserId);
+      const newSessionCookie = signinRes.headers.get('set-cookie').match(/limitscope_session=([^;]+)/)[1];
+
+      // 7. Forgot Password
+      clearSentMailLog();
+      const forgotRes = await fetch(`${base}/auth/forgot-password`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ email: testEmail }),
+      });
+      assert.equal(forgotRes.status, 200);
+
+      // Check mail and extract token
+      const resetMail = getSentMailLog().find((m) => m.to === testEmail);
+      assert.ok(resetMail);
+      const resetTokenMatch = resetMail.text.match(/token=([a-f0-9]+)/);
+      assert.ok(resetTokenMatch);
+      const resetToken = resetTokenMatch[1];
+
+      // 8. Reset Password
+      const newPassword = 'BrandNewPassword456!';
+      const resetRes = await fetch(`${base}/auth/reset-password`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ token: resetToken, password: newPassword }),
+      });
+      assert.equal(resetRes.status, 200);
+
+      // Previous session must be revoked after password reset
+      const postResetSessionCheck = await fetch(`${base}/protected`, {
+        headers: { cookie: `limitscope_session=${newSessionCookie}` },
+      });
+      assert.equal(postResetSessionCheck.status, 401);
+
+      // Sign in with new password succeeds
+      const newSigninRes = await fetch(`${base}/auth/signin`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ email: testEmail, password: newPassword }),
+      });
+      assert.equal(newSigninRes.status, 200);
+
+      // Old password fails
+      const oldPassSigninRes = await fetch(`${base}/auth/signin`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ email: testEmail, password: initialPassword }),
+      });
+      assert.equal(oldPassSigninRes.status, 401);
+    });
+  } finally {
+    await prisma.verificationToken.deleteMany({ where: { email: testEmail } }).catch(() => {});
+    await prisma.passwordResetToken.deleteMany({ where: { email: testEmail } }).catch(() => {});
+    if (createdUserId) {
+      await prisma.user.delete({ where: { id: createdUserId } }).catch(() => {});
+    }
+    await disconnectPrisma();
+  }
+});
+
+test('Authentication: delivery failures are recoverable and do not enumerate accounts', async (t) => {
+  if (!requireTestDatabase(t)) return;
+
+  const prisma = getPrismaClient();
+  const repository = createRepositories(prisma);
+  const testEmail = `email-failure-${randomUUID()}@example.test`;
+  const password = 'RecoverablePassword123!';
+  const sent = [];
+  const emailService = {
+    failVerification: true,
+    failReset: true,
+    async sendVerificationEmail(message) {
+      if (this.failVerification) throw new Error('smtp unavailable');
+      sent.push({ kind: 'verify', ...message });
+    },
+    async sendPasswordResetEmail(message) {
+      if (this.failReset) throw new Error('smtp unavailable');
+      sent.push({ kind: 'reset', ...message });
+    },
+  };
+  let createdUserId;
+
+  try {
+    await withAuthServer(repository, async (base) => {
+      const post = (path, body) => fetch(`${base}${path}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+
+      const failedSignup = await post('/auth/signup', { email: testEmail, password });
+      assert.equal(failedSignup.status, 503);
+      assert.equal((await failedSignup.json()).error.code, 'EMAIL_DELIVERY_FAILED');
+
+      const existing = await repository.findUserByEmail(testEmail);
+      assert.ok(existing, 'the account must exist so the user can recover');
+      createdUserId = existing.id;
+
+      emailService.failVerification = false;
+      const retry = await post('/auth/signup', { email: testEmail, password });
+      assert.equal(retry.status, 200);
+      const retryBody = await retry.json();
+      assert.equal(retryBody.recovery, true);
+      assert.equal(sent.filter((message) => message.kind === 'verify').length, 1);
+
+      const failedReset = await post('/auth/forgot-password', { email: testEmail });
+      assert.equal(failedReset.status, 200);
+      assert.match((await failedReset.json()).message, /If an account exists/);
+
+      const unknownReset = await post('/auth/forgot-password', {
+        email: `unknown-${randomUUID()}@example.test`,
+      });
+      assert.equal(unknownReset.status, 200);
+      assert.match((await unknownReset.json()).message, /If an account exists/);
+    }, { emailService });
+  } finally {
+    await prisma.verificationToken.deleteMany({ where: { email: testEmail } }).catch(() => {});
+    await prisma.passwordResetToken.deleteMany({ where: { email: testEmail } }).catch(() => {});
+    if (createdUserId) {
+      await prisma.user.delete({ where: { id: createdUserId } }).catch(() => {});
+    }
+    await disconnectPrisma();
+  }
+});
+
+test('Authentication: rate limits key on the forwarded client when the proxy is trusted', async () => {
+  const { rateLimit } = createAuthMiddleware({});
+  const handler = rateLimit('unit', 1, 60_000);
+
+  const request = ({ ip, remoteAddress = '10.0.0.1', trustProxy = false }) => ({
+    ip,
+    socket: { remoteAddress },
+    app: { get: (key) => (key === 'trust proxy' ? (trustProxy ? 1 : false) : undefined) },
+  });
+  const run = async (req) => {
+    let outcome = 'next';
+    await handler(req, {}, (error) => { outcome = error ?? 'next'; });
+    return outcome;
+  };
+
+  // Behind a trusted proxy the socket address is shared by every client, so the
+  // forwarded address must be used: one noisy client cannot exhaust the bucket.
+  assert.equal(await run(request({ ip: '203.0.113.10', trustProxy: true })), 'next');
+  assert.equal(await run(request({ ip: '203.0.113.11', trustProxy: true })), 'next');
+  const limited = await run(request({ ip: '203.0.113.10', trustProxy: true }));
+  assert.equal(limited.code, 'AUTH_RATE_LIMITED');
+
+  // Without a trusted proxy the direct socket address still applies.
+  assert.equal(await run(request({ ip: undefined, remoteAddress: '198.51.100.1' })), 'next');
+  assert.equal(await run(request({ ip: undefined, remoteAddress: '198.51.100.2' })), 'next');
+  assert.equal((await run(request({ ip: undefined, remoteAddress: '198.51.100.1' }))).code, 'AUTH_RATE_LIMITED');
+});
+
+test('Authentication: CSRF applies to session-cookie writes, not pre-auth or Bearer requests', () => {
+  const { verifyCsrf } = createAuthMiddleware({});
+  const run = (request) => {
+    let outcome = 'next';
+    verifyCsrf(request, {}, (error) => { outcome = error ?? 'next'; });
+    return outcome;
+  };
+  const request = ({ path = '/api-profiles', method = 'POST', cookies = {}, header } = {}) => ({
+    path,
+    method,
+    cookies,
+    get: (name) => (name === 'x-csrf-token' ? header : undefined),
+  });
+
+  assert.equal(run(request({ cookies: { limitscope_session: 'session' } })).code, 'CSRF_TOKEN_INVALID');
+  assert.equal(run(request({ cookies: { limitscope_session: 'session' }, header: 'token' })).code, 'CSRF_TOKEN_INVALID');
+  assert.equal(run(request({
+    cookies: { limitscope_session: 'session', limitscope_csrf: 'token' },
+    header: 'different',
+  })).code, 'CSRF_TOKEN_INVALID');
+  assert.equal(run(request({
+    cookies: { limitscope_session: 'session', limitscope_csrf: 'token' },
+    header: 'token',
+  })), 'next');
+
+  // Pre-authentication endpoints establish the session (or consume a one-time
+  // emailed token) and are covered by the Origin guard instead.
+  assert.equal(run(request({ path: '/auth/signin', cookies: { limitscope_session: 'session' } })), 'next');
+  assert.equal(run(request({ path: '/auth/reset-password', cookies: { limitscope_session: 'session' } })), 'next');
+
+  // No session cookie means no ambient credential to forge.
+  assert.equal(run(request({ cookies: {} })), 'next');
+  // Safe methods never require a token.
+  assert.equal(run(request({ method: 'GET', cookies: { limitscope_session: 'session' } })), 'next');
+});
+
+test('Authentication: the shared limiter enforces one budget across instances and fails closed', async () => {
+  const buckets = new Map();
+  const reservations = [];
+  const repository = {
+    async checkAndReserveBudgetBatch(checks) {
+      reservations.push(checks);
+      const check = checks[0];
+      const bucketKey = `${check.scopeKey}:${check.windowStart.getTime()}`;
+      const current = buckets.get(bucketKey) ?? 0;
+      if (current + 1 > check.limit) return { allowed: false, failedCheck: check, current, limit: check.limit };
+      buckets.set(bucketKey, current + 1);
+      return { allowed: true };
+    },
+    async pruneRequestBudgets() { return 0; },
+  };
+
+  const request = {
+    ip: '203.0.113.44',
+    socket: { remoteAddress: '10.0.0.1' },
+    app: { get: () => 1 },
+  };
+  const run = async (handler) => {
+    let outcome = 'next';
+    await handler(request, {}, (error) => { outcome = error ?? 'next'; });
+    return outcome;
+  };
+
+  // Two middleware instances model two serverless instances sharing the table.
+  const firstInstance = createAuthMiddleware(repository, { rateLimitStore: createSharedRateLimitStore({ repository }) });
+  const secondInstance = createAuthMiddleware(repository, { rateLimitStore: createSharedRateLimitStore({ repository }) });
+  assert.equal(await run(firstInstance.rateLimit('signin', 1, 60_000)), 'next');
+  assert.equal((await run(secondInstance.rateLimit('signin', 1, 60_000))).code, 'AUTH_RATE_LIMITED');
+
+  const reservation = reservations[0][0];
+  assert.equal(reservation.scopeType, 'auth_rate_limit');
+  assert.equal(reservation.scopeKey, 'auth:signin:203.0.113.44');
+  assert.equal(reservation.windowType, 'fixed_window');
+  assert.equal(reservation.windowStart instanceof Date, true);
+
+  // A shared store that cannot reserve must reject, never fall back to a
+  // per-instance allowance.
+  const unavailable = createAuthMiddleware({}, {
+    rateLimitStore: { async consume() { throw new Error('database unavailable'); } },
+  });
+  const failure = await run(unavailable.rateLimit('signin', 10, 60_000));
+  assert.equal(failure.status, 503);
+  assert.equal(failure.code, 'AUTH_RATE_LIMIT_UNAVAILABLE');
+});
+
+test('Authentication: a skipped in-flight prune does not delay the next prune window', async () => {
+  let nowMs = 1000;
+  let pruneCalls = 0;
+  let resolvePrune;
+  const repository = {
+    async checkAndReserveBudgetBatch() { return { allowed: true }; },
+    pruneRequestBudgets() {
+      pruneCalls += 1;
+      return new Promise((resolve) => { resolvePrune = resolve; });
+    },
+  };
+  const store = createSharedRateLimitStore({
+    repository,
+    now: () => nowMs,
+    pruneIntervalMs: 1000,
+    retentionMs: 2000,
+  });
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+  await store.consume('auth:signin:203.0.113.44', { limit: 10, windowMs: 1000 });
+  await flush();
+  assert.equal(pruneCalls, 1);
+
+  // A second request arrives while the first prune is still running. The old
+  // ordering advanced lastPruneAt here, postponing the next prune by an hour.
+  nowMs = 1500;
+  await store.consume('auth:signin:203.0.113.44', { limit: 10, windowMs: 1000 });
+  await flush();
+  assert.equal(pruneCalls, 1);
+
+  resolvePrune();
+  await flush();
+  nowMs = 2100;
+  await store.consume('auth:signin:203.0.113.44', { limit: 10, windowMs: 1000 });
+  await flush();
+  assert.equal(pruneCalls, 2);
+});

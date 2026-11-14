@@ -1,0 +1,105 @@
+import { ApiError } from './errors.js';
+
+const EXPENSIVE_PATHS = new Set(['/simulations', '/inference', '/experiments', '/benchmarks']);
+
+export function createFixedWindowLimiter({ maxRequests, windowMs, maxClients, now }) {
+  const clients = new Map();
+  return (clientKey) => {
+    const timestamp = now();
+    for (const [key, bucket] of clients) {
+      if (timestamp >= bucket.resetAt) clients.delete(key);
+    }
+    let bucket = clients.get(clientKey);
+    if (!bucket || timestamp >= bucket.resetAt) {
+      if (clients.size >= maxClients) clients.delete(clients.keys().next().value);
+      bucket = { count: 0, resetAt: timestamp + windowMs };
+      clients.set(clientKey, bucket);
+    }
+    if (bucket.count >= maxRequests) {
+      return { allowed: false, remaining: 0, resetAt: bucket.resetAt };
+    }
+    bucket.count += 1;
+    return { allowed: true, remaining: maxRequests - bucket.count, resetAt: bucket.resetAt };
+  };
+}
+
+// Resolves the client identity used for rate limiting. Behind a trusted proxy
+// (hosted mode) the connecting socket is the proxy, so every client would share
+// one bucket; only then is the forwarded address used.
+//
+// Vercel's edge overwrites X-Forwarded-For with the public client IP and does
+// not forward a client-supplied value (vercel.com/docs/headers/request-headers).
+// Express with `trust proxy = 1` therefore reads that single, proxy-controlled
+// hop. In local mode proxy trust is disabled and `request.ip` is the socket
+// address, so a forged X-Forwarded-For header is ignored.
+export function resolveClientIp(request) {
+  return (request?.app?.get('trust proxy') && request.ip) ? request.ip : (request?.socket?.remoteAddress ?? 'unknown');
+}
+
+export function createRequestGuards({
+  general = { maxRequests: 120, windowMs: 60_000 },
+  expensive = { maxRequests: 8, windowMs: 60_000 },
+  maxConcurrentExpensive = 2,
+  maxTrackedClients = 512,
+  now = Date.now,
+} = {}) {
+  if (![general.maxRequests, general.windowMs, expensive.maxRequests, expensive.windowMs, maxConcurrentExpensive, maxTrackedClients]
+    .every((value) => Number.isSafeInteger(value) && value > 0)) {
+    throw new TypeError('Request guard limits must be positive safe integers');
+  }
+  const generalLimit = createFixedWindowLimiter({ ...general, maxClients: maxTrackedClients, now });
+  const expensiveLimit = createFixedWindowLimiter({ ...expensive, maxClients: maxTrackedClients, now });
+  let activeExpensive = 0;
+
+  function applyRateLimit(response, result, label) {
+    response.set('RateLimit-Limit', String(result.limit));
+    response.set('RateLimit-Remaining', String(result.remaining));
+    response.set('RateLimit-Reset', String(Math.ceil(result.resetAt / 1000)));
+    if (result.allowed) return false;
+    response.set('Retry-After', String(Math.max(1, Math.ceil((result.resetAt - now()) / 1000))));
+    response.status(429).json({ error: { code: 'RATE_LIMITED', message: `Request limit exceeded for ${label}; retry after the indicated delay` } });
+    return true;
+  }
+
+  const generalMiddleware = (request, response, next) => {
+    const result = generalLimit(resolveClientIp(request));
+    result.limit = general.maxRequests;
+    if (!applyRateLimit(response, result, 'API requests')) next();
+  };
+
+  const expensiveMiddleware = (request, response, next) => {
+    if (request.method !== 'POST' || (!EXPENSIVE_PATHS.has(request.path) && !/^\/api-profiles\/[0-9a-f-]+\/imports$/i.test(request.path))) return next();
+    const result = expensiveLimit(resolveClientIp(request));
+    result.limit = expensive.maxRequests;
+    if (applyRateLimit(response, result, 'simulation and analysis operations')) return;
+    if (activeExpensive >= maxConcurrentExpensive) {
+      response.set('Retry-After', '1');
+      response.status(429).json({ error: { code: 'COMPUTATION_BUSY', message: 'All bounded computation slots are in use; retry shortly' } });
+      return;
+    }
+    activeExpensive += 1;
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      activeExpensive -= 1;
+    };
+    response.once('finish', release);
+    response.once('close', release);
+    next();
+  };
+
+  return Object.freeze({ generalMiddleware, expensiveMiddleware });
+}
+
+export function createOriginGuard(allowedOrigins) {
+  const allowlist = new Set(allowedOrigins);
+  return (request, _response, next) => {
+    const origin = request.get('Origin');
+    if (origin && !allowlist.has(origin)) {
+      next(new ApiError(403, 'ORIGIN_NOT_ALLOWED', 'This browser origin is not allowed'));
+      return;
+    }
+    next();
+  };
+}

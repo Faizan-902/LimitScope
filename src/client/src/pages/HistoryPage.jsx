@@ -1,0 +1,132 @@
+import { useState, useEffect } from 'react';
+import { api } from '../api/client.js';
+
+export default function HistoryPage({ profiles = [], activeProfileId, onNavigate }) {
+  const [selectedId, setSelectedId] = useState(activeProfileId ?? profiles[0]?.id ?? '');
+  const [inspections, setInspections] = useState([]);
+  const [imports, setImports] = useState([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState(null);
+
+  useEffect(() => {
+    if (!selectedId) return;
+    setLoading(true);
+    setError(null);
+    api.getApiProfile(selectedId)
+      .then((data) => {
+        setInspections(data.inspections ?? []);
+        setImports(data.imports ?? []);
+      })
+      .catch((err) => setError(err.message))
+      .finally(() => setLoading(false));
+  }, [selectedId]);
+
+  return (
+    <div className="workspace-view">
+      <div className="workspace-header">
+        <h1>Observation & Inspection History</h1>
+        <p>Review historical inspection snapshots, changes in reported headers, and imported trace telemetry.</p>
+      </div>
+
+      {error && (
+        <div className="notice notice-error" role="alert">
+          {error}
+        </div>
+      )}
+
+      {profiles.length === 0 ? (
+        <div className="panel empty-state">
+          <span className="empty-mark" aria-hidden="true">◷</span>
+          <h3>No API Profiles Registered Yet</h3>
+          <p>Register an API profile to view historical inspection snapshots and observation imports.</p>
+          {onNavigate && (
+            <div style={{ marginTop: '16px' }}>
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={() => onNavigate('observations')}
+              >
+                Register an API Profile →
+              </button>
+            </div>
+          )}
+        </div>
+      ) : (
+        <>
+          <div className="panel form-row">
+            <div className="form-group" style={{ flex: 1 }}>
+              <label htmlFor="history-profile-select">Select API Profile</label>
+              <select
+                id="history-profile-select"
+                value={selectedId}
+                onChange={(e) => setSelectedId(e.target.value)}
+              >
+                {profiles.map((p) => (
+                  <option key={p.id} value={p.id}>{p.name}</option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+      <div className="history-sections-grid">
+        <div className="panel history-col">
+          <h3>Inspection Snapshots ({inspections.length})</h3>
+          {inspections.length === 0 ? (
+            <p className="empty-subtext">No inspection snapshots recorded yet. Use the Inspect API workspace to perform one-shot inspection.</p>
+          ) : (
+            <div className="timeline-list">
+              {inspections.map((item, idx) => {
+                const prev = inspections[idx + 1];
+                const quotaChanged = prev && prev.extractedLimits?.limit !== item.extractedLimits?.limit;
+                return (
+                  <div key={item.id} className="timeline-item">
+                    <div className="timeline-header">
+                      <span className="timeline-time">{new Date(item.createdAt).toLocaleString()}</span>
+                      <span className={`status-pill status-${item.httpStatus === 200 ? 'ok' : 'warn'}`}>
+                        HTTP {item.httpStatus}
+                      </span>
+                    </div>
+                    <div className="timeline-body">
+                      <div>Limit: <strong>{item.extractedLimits?.limit ?? 'N/A'}</strong></div>
+                      <div>Remaining: <strong>{item.extractedLimits?.remaining ?? 'N/A'}</strong></div>
+                      <div>Reset In: <strong>{item.extractedLimits?.resetSeconds ? `${item.extractedLimits.resetSeconds}s` : 'N/A'}</strong></div>
+                      {quotaChanged && (
+                        <div className="quota-change-alert">
+                          ⚠️ Quota limit changed from {prev.extractedLimits?.limit} to {item.extractedLimits?.limit}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        <div className="panel history-col">
+          <h3>Observation Imports ({imports.length})</h3>
+          {imports.length === 0 ? (
+            <p className="empty-subtext">No observation imports stored yet for this profile.</p>
+          ) : (
+            <div className="timeline-list">
+              {imports.map((item) => (
+                <div key={item.id} className="timeline-item">
+                  <div className="timeline-header">
+                    <span className="timeline-time">{new Date(item.created_at).toLocaleString()}</span>
+                    <span className="badge badge-format">{item.source_format?.toUpperCase()}</span>
+                  </div>
+                  <div className="timeline-body">
+                    <div>Observations: <strong>{item.observation_count}</strong></div>
+                    <div>Import ID: <code>{item.id.slice(0, 8)}...</code></div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+        </>
+      )}
+    </div>
+  );
+}

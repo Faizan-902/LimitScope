@@ -1,0 +1,67 @@
+import { getPrismaClient } from '../src/db/prisma.js';
+import { createRepositories } from '../src/db/repositories.js';
+import { createApp } from '../src/server/app.js';
+import { readRuntimeConfig } from '../src/server/config.js';
+
+let appInstance = null;
+let repositoryInstance = null;
+let readinessPromise = null;
+
+// A deployed Vercel function must never run the local-only profile: that would
+// silently fall back to per-instance rate limits, disable `__Host-` cookies,
+// and disable proxy trust. Fail loudly instead.
+export function assertDeployedAccessMode(config, env = process.env) {
+  const deployed = env.VERCEL === '1' && ['production', 'preview'].includes(env.VERCEL_ENV);
+  if (deployed && config.accessMode !== 'hosted') {
+    throw new Error('LIMITSCOPE_ACCESS_MODE=hosted is required in deployed Vercel environments');
+  }
+}
+
+export function getApp() {
+  if (!appInstance) {
+    // Check the deployment mode before full config validation so a missing or
+    // local-only mode reports the actionable error, not a downstream one.
+    assertDeployedAccessMode(
+      { accessMode: process.env.LIMITSCOPE_ACCESS_MODE ?? 'local-only' },
+      process.env,
+    );
+    const config = readRuntimeConfig(process.env);
+    const prisma = getPrismaClient({
+      connectionString: process.env.DATABASE_URL,
+      nodeEnv: config.nodeEnv,
+    });
+    const repository = createRepositories(prisma);
+    repositoryInstance = repository;
+    appInstance = createApp({
+      repository,
+      allowedOrigins: config.allowedOrigins,
+      frontendOrigin: config.frontendOrigin,
+      publicOrigin: config.publicOrigin,
+      emailConfig: config.email,
+      serveClient: false, // Vercel serves static assets directly via Edge CDN
+      trustProxy: config.accessMode === 'hosted' ? 1 : false,
+      accessMode: config.accessMode,
+    });
+  }
+  return appInstance;
+}
+
+export default async function handler(req, res) {
+  const app = getApp();
+  const requestPath = (req.url ?? '').split('?')[0];
+  const path = requestPath.length > 1 ? requestPath.replace(/\/+$/, '') : requestPath;
+  const bypassReadiness = ['/health', '/api/health', '/ready', '/api/ready'].includes(path);
+  if (!bypassReadiness) {
+    try {
+      readinessPromise ??= repositoryInstance.checkReady();
+      await readinessPromise;
+    } catch {
+      readinessPromise = null;
+      res.statusCode = 503;
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ status: 'unavailable' }));
+      return;
+    }
+  }
+  return app(req, res);
+}

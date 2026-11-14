@@ -1,0 +1,146 @@
+import { useCallback, useEffect, useState } from 'react';
+import { api } from '../api/client.js';
+import { formatNumber, formatPercent } from '../data/models.js';
+import { EmptyState, Notice, PageHeader, SectionHeading } from '../components/Notice.jsx';
+
+const METRICS = [
+  ['topRankedModelAccuracy', 'Model in best set', 'Fraction of trials where the true model appears in the tied-best set.'],
+  ['parameterRecoveryAccuracyWhenIdentifiable', 'Parameter recovery', 'Recovery rate on cases the benchmark marks identifiable.'],
+  ['ambiguityRate', 'Ambiguity rate', 'Fraction of trials with multiple tied-best candidates.'],
+  ['accuracyOnDistinguishableCases', 'Distinguishable-case accuracy', 'Model accuracy for traces marked observationally distinguishable.'],
+  ['accuracyOnObservationallyAmbiguousCases', 'Ambiguous-case accuracy', 'Model accuracy for traces marked observationally ambiguous.'],
+];
+
+function SummaryMetrics({ summary }) {
+  if (!summary) return <EmptyState title="Summary is not available">This record did not include benchmark metrics.</EmptyState>;
+  return <>
+    <div className="metric-grid">
+      {METRICS.map(([key, label, help]) => <div className="metric-cell" key={key} title={help}><span>{label}</span><strong>{formatPercent(summary[key])}</strong></div>)}
+    </div>
+    <div className="benchmark-counts">
+      <div><span>Trials</span><strong>{summary.trialCount ?? '—'}</strong></div>
+      <div><span>Identifiable cases</span><strong>{summary.parameterIdentifiableCases ?? '—'}</strong></div>
+      <div><span>Undetermined parameters</span><strong>{summary.parameterNotDeterminedCases ?? '—'}</strong></div>
+      <div><span>Candidate-request evaluations</span><strong>{formatNumber(summary.totalCandidateRequestEvaluations, 0)}</strong></div>
+      <div><span>Average evaluations / trial</span><strong>{formatNumber(summary.averageCandidateRequestEvaluations, 1)}</strong></div>
+    </div>
+    {summary.classifications && <div className="classification-list" aria-label="Trial classifications">{Object.entries(summary.classifications).map(([label, count]) => <div key={label}><span>{label.replaceAll('-', ' ')}</span><strong>{count}</strong></div>)}</div>}
+  </>;
+}
+
+function TrialTable({ trials }) {
+  if (!trials?.length) return null;
+  return <div className="table-scroll">
+    <table className="data-table benchmark-table">
+      <caption>Measured trial outcomes from this run</caption>
+      <thead><tr><th scope="col">Trial</th><th scope="col">Condition</th><th scope="col">Model in best set</th><th scope="col">Parameters recovered</th><th scope="col">Ambiguous</th><th scope="col">Fit score</th><th scope="col">Inference time</th></tr></thead>
+      <tbody>{trials.map((trial) => <tr key={trial.name}>
+        <td><strong>{trial.name}</strong></td><td>{trial.condition}</td>
+        <td>{trial.inference.topRankedModelAccuracy ? 'Yes' : 'No'}</td>
+        <td>{trial.inference.parametersRecovered ? 'Yes' : 'No'}</td>
+        <td>{trial.inference.ambiguous ? 'Yes' : 'No'}</td>
+        <td>{formatPercent(trial.inference.topScore)}</td>
+        <td>{formatNumber(trial.inference.inferenceElapsedMs, 2)} ms</td>
+      </tr>)}</tbody>
+    </table>
+  </div>;
+}
+
+export default function BenchmarksPage({ latestBenchmark, onBenchmarkComplete }) {
+  const [history, setHistory] = useState([]);
+  const [historyState, setHistoryState] = useState('loading');
+  const [historyError, setHistoryError] = useState('');
+  const [activeRecord, setActiveRecord] = useState(latestBenchmark ?? null);
+  const [activeSummary, setActiveSummary] = useState(latestBenchmark?.result?.summary ?? null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+  const [selectedId, setSelectedId] = useState('');
+
+  const loadHistory = useCallback(async () => {
+    setHistoryState('loading');
+    setHistoryError('');
+    try {
+      const payload = await api.listBenchmarks(20);
+      setHistory(Array.isArray(payload?.items) ? payload.items : []);
+      setHistoryState('loaded');
+    } catch (requestError) {
+      setHistoryError(requestError.message);
+      setHistoryState('error');
+    }
+  }, []);
+
+  useEffect(() => { loadHistory(); }, [loadHistory]);
+  useEffect(() => {
+    if (latestBenchmark) {
+      setActiveRecord(latestBenchmark);
+      setActiveSummary(latestBenchmark.result?.summary ?? null);
+    }
+  }, [latestBenchmark]);
+
+  async function runBenchmark() {
+    if (loading) return;
+    setLoading(true);
+    setError('');
+    try {
+      const result = await api.runBenchmark();
+      setActiveRecord(result);
+      setActiveSummary(result.result?.summary ?? null);
+      onBenchmarkComplete(result);
+      await loadHistory();
+    } catch (requestError) {
+      setError(requestError.message);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function openHistory(id) {
+    setSelectedId(id);
+    setError('');
+    try {
+      const record = await api.getRecord('benchmarks', id);
+      setActiveRecord(record);
+      setActiveSummary(record.summary ?? null);
+    } catch (requestError) {
+      setError(requestError.message);
+    }
+  }
+
+  return (
+    <div className="page-stack">
+      <PageHeader eyebrow="Analysis / benchmarks" title="Measure the fixed benchmark." aside={<span className="limit-chip">11 seeded trials</span>}>
+        The API runs one bounded benchmark configuration. Results describe these simulated cases only; they do not establish accuracy on every possible limiter.
+      </PageHeader>
+
+      <section className="panel benchmark-run-panel">
+        <div><SectionHeading title="Run benchmark" detail="Uses the backend's fixed trace schedules, candidate grid, and noise seeds." />
+          <p className="method-note"><strong>Measured timing</strong><span>Inference timings use a local high-resolution clock and vary with machine and system load.</span></p>
+        </div>
+        <button className="button button-primary" type="button" disabled={loading} onClick={runBenchmark}>{loading ? 'Running 11 trials…' : 'Run fixed benchmark'}</button>
+      </section>
+      {error && <Notice tone="error" title="Benchmark request failed">{error}</Notice>}
+
+      <div className="benchmark-layout">
+        <section className="panel benchmark-history-panel">
+          <SectionHeading title="Saved summaries" detail="The API returns the latest 20 benchmark summaries." />
+          {historyState === 'loading' && <p className="loading-line" role="status">Loading saved summaries…</p>}
+          {historyState === 'error' && <Notice tone="error" title="Could not load saved summaries" onRetry={loadHistory}>{historyError}</Notice>}
+          {historyState === 'loaded' && history.length === 0 && <EmptyState title="No benchmark history">Run the fixed benchmark to save a summary.</EmptyState>}
+          {historyState === 'loaded' && history.length > 0 && <ul className="saved-benchmark-list">{history.map((item) => <li key={item.id}><button className={selectedId === item.id ? 'saved-benchmark-active' : ''} type="button" onClick={() => openHistory(item.id)}><span><strong>{item.summary?.trialCount ?? item.trial_count ?? '—'} trials</strong><code>{item.id}</code></span><span className="saved-benchmark-score">{formatPercent(item.summary?.topRankedModelAccuracy)}</span></button></li>)}</ul>}
+        </section>
+
+        <section className="panel benchmark-summary-panel">
+          <SectionHeading title={activeRecord ? 'Benchmark summary' : 'Results'} detail={activeRecord ? `Record ${activeRecord.id}` : 'Run or retrieve a saved benchmark.'} />
+          {activeRecord ? <SummaryMetrics summary={activeSummary} /> : <EmptyState title="No summary selected">Choose a saved benchmark or run the fixed benchmark.</EmptyState>}
+        </section>
+      </div>
+
+      {activeRecord?.result?.trials && <section className="panel"><SectionHeading title="Trial detail" detail="Each timing is a local measurement, not a performance guarantee." /><TrialTable trials={activeRecord.result.trials} /></section>}
+      <details className="panel metric-definitions">
+        <summary>Metric definitions and limits</summary>
+        <dl>{METRICS.map(([key, label, help]) => <div key={key}><dt>{label}</dt><dd>{help} Source field: <code>{key}</code>.</dd></div>)}<div><dt>Classification</dt><dd>Trials are labeled incorrect, correct-but-ambiguous, or correct-unique based on the benchmark's fixed ground truth and the tied-best set.</dd></div></dl>
+        <p>The benchmark is a small deterministic fixture. Timing, accuracy, and ambiguity rates should not be generalized beyond these 11 trials.</p>
+      </details>
+    </div>
+  );
+}

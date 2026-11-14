@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: ['22.13.0', '22', '24']
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: limitscope
+          POSTGRES_PASSWORD: limitscope-test
+          POSTGRES_DB: limitscope_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U limitscope -d limitscope_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DATABASE_URL: postgresql://limitscope:limitscope-test@127.0.0.1:5432/limitscope_test
+      DIRECT_URL: postgresql://limitscope:limitscope-test@127.0.0.1:5432/limitscope_test
+      LIMITSCOPE_TEST_DATABASE_URL: postgresql://limitscope:limitscope-test@127.0.0.1:5432/limitscope_test
+      PGPASSWORD: limitscope-test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+      - run: npm ci
+      - run: npx prisma generate
+      - run: npx prisma validate
+      - run: npx prisma migrate deploy
+      - run: npx prisma migrate status
+      - name: Prove a fresh PostgreSQL database can deploy all Prisma migrations
+        run: |
+          psql -h 127.0.0.1 -U limitscope -d limitscope_test -v ON_ERROR_STOP=1 \
+            -c 'CREATE DATABASE limitscope_ci_fresh'
+          DATABASE_URL='postgresql://limitscope:limitscope-test@127.0.0.1:5432/limitscope_ci_fresh' \
+          DIRECT_URL='postgresql://limitscope:limitscope-test@127.0.0.1:5432/limitscope_ci_fresh' \
+            npx prisma migrate deploy
+          DATABASE_URL='postgresql://limitscope:limitscope-test@127.0.0.1:5432/limitscope_ci_fresh' \
+          DIRECT_URL='postgresql://limitscope:limitscope-test@127.0.0.1:5432/limitscope_ci_fresh' \
+            npx prisma migrate status | tee /tmp/limitscope-migrate-status.txt
+          grep -q 'Database schema is up to date!' /tmp/limitscope-migrate-status.txt
+      - run: npm audit --audit-level=high
+      - run: npm audit signatures
+      - run: npm test
+      - run: npm run test:frontend
+      - run: npm run lint
+      - run: npm run build
+      - run: npm run benchmark

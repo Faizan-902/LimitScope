@@ -1,0 +1,231 @@
+import { useCallback, useEffect, useState } from 'react';
+import { api } from '../api/client.js';
+import { EmptyState, Notice, PageHeader, SectionHeading } from '../components/Notice.jsx';
+
+export default function ApiObservationsPage({
+  user,
+  onShowAuth,
+  onNavigate,
+  onAnalyze,
+  onProfileCreated,
+}) {
+  const [profiles, setProfiles] = useState([]);
+  const [profile, setProfile] = useState(null);
+  const [profileImports, setProfileImports] = useState([]);
+  const [name, setName] = useState('');
+  const [baseUrl, setBaseUrl] = useState('');
+  const [notes, setNotes] = useState('');
+  const [fileText, setFileText] = useState('');
+  const [format, setFormat] = useState('csv');
+  const [timeField, setTimeField] = useState('timestamp');
+  const [statusField, setStatusField] = useState('status');
+  const [outcomeField, setOutcomeField] = useState('accepted');
+  const [acceptedCodes, setAcceptedCodes] = useState('200, 201, 202, 204');
+  const [rejectedCodes, setRejectedCodes] = useState('429');
+  const [preview, setPreview] = useState(null);
+  const [registerError, setRegisterError] = useState('');
+  const [importError, setImportError] = useState('');
+  const [message, setMessage] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  function importRequest() {
+    const codes = (value) => value.split(',').map((part) => Number(part.trim())).filter(Number.isInteger);
+    return { format, content: fileText, mapping: { timestamp: timeField, status: statusField, accepted: outcomeField }, statusMapping: { accepted: codes(acceptedCodes), rejected: codes(rejectedCodes) } };
+  }
+
+  const loadProfiles = useCallback(async () => {
+    if (user === null) {
+      setProfiles([]);
+      setRegisterError('');
+      return;
+    }
+    try {
+      const result = await api.listApiProfiles();
+      setProfiles(result.items ?? []);
+      setRegisterError('');
+    } catch (cause) {
+      if (cause?.status === 401 || cause?.code === 'UNAUTHORIZED') {
+        setProfiles([]);
+      } else {
+        setRegisterError(cause.message);
+      }
+    }
+  }, [user]);
+
+  async function openProfile(item) {
+    setProfile(item); setPreview(null); setImportError('');
+    try { const detail = await api.getApiProfile(item.id); setProfile(detail); setProfileImports(detail.imports ?? []); }
+    catch (cause) { setImportError(cause.message); }
+  }
+
+  useEffect(() => { loadProfiles(); }, [loadProfiles]);
+
+  async function register(event) {
+    event.preventDefault(); setBusy(true); setRegisterError('');
+
+    if (user === null) {
+      setRegisterError('Authentication is required to register and isolate API profiles. Please sign in or create an account.');
+      setBusy(false);
+      if (onShowAuth) onShowAuth();
+      else if (onNavigate) onNavigate('auth');
+      return;
+    }
+
+    try {
+      const saved = await api.createApiProfile({ name, baseUrl: baseUrl || null, notes: notes || null });
+      setProfile(saved); setName(''); setBaseUrl(''); setNotes(''); setMessage('API profile registered. Its URL is descriptive metadata only.'); await loadProfiles();
+      if (onProfileCreated) onProfileCreated(saved);
+    } catch (cause) {
+      if (cause?.status === 401 || cause?.code === 'UNAUTHORIZED') {
+        setRegisterError('Authentication session expired or required. Please sign in to register API profiles.');
+        if (onShowAuth) onShowAuth();
+        else if (onNavigate) onNavigate('auth');
+      } else {
+        setRegisterError(cause.message);
+      }
+    } finally { setBusy(false); }
+  }
+
+  async function handleDeleteProfile(id) {
+    if (typeof window !== 'undefined' && !window.confirm('Delete this API profile and its associated telemetry?')) return;
+    setBusy(true); setRegisterError('');
+    try {
+      await api.deleteApiProfile(id);
+      setProfile(null);
+      setPreview(null);
+      setProfileImports([]);
+      setMessage('API profile deleted successfully.');
+      await loadProfiles();
+    } catch (cause) {
+      if (cause?.status === 401 || cause?.code === 'UNAUTHORIZED') {
+        setRegisterError('Authentication is required. Please sign in to delete API profiles.');
+        if (onShowAuth) onShowAuth();
+      } else {
+        setRegisterError(cause.message);
+      }
+    } finally { setBusy(false); }
+  }
+
+  async function prepareImport(event) {
+    event.preventDefault(); setBusy(true); setImportError(''); setMessage(''); setPreview(null);
+    try {
+      if (!profile) throw new Error('Select a registered API first.');
+      if (new TextEncoder().encode(fileText).length > 256 * 1024) throw new Error('Import files are limited to 256 KiB.');
+      const request = importRequest();
+      setPreview(await api.previewObservations(profile.id, request));
+    } catch (cause) {
+      if (cause?.status === 401 || cause?.code === 'UNAUTHORIZED') {
+        setImportError('Authentication is required. Please sign in to import observations.');
+        if (onShowAuth) onShowAuth();
+      } else {
+        setImportError(cause.message);
+      }
+    } finally { setBusy(false); }
+  }
+
+  async function saveImport() {
+    setBusy(true); setImportError('');
+    try {
+      const saved = await api.importObservations(profile.id, importRequest());
+      setMessage(`Imported ${saved.observation_count} observations. Registered URL was not contacted.`);
+      setPreview(saved); setProfileImports((current) => [{ id: saved.id, source_format: saved.source_format ?? format, observation_count: saved.observation_count, created_at: saved.created_at }, ...current]); onAnalyze(saved.trace);
+    } catch (cause) {
+      if (cause?.status === 401 || cause?.code === 'UNAUTHORIZED') {
+        setImportError('Authentication is required. Please sign in to import observations.');
+        if (onShowAuth) onShowAuth();
+      } else {
+        setImportError(cause.message);
+      }
+    } finally { setBusy(false); }
+  }
+
+  return <div className="page-stack">
+    <PageHeader eyebrow="Workspace / API observations" title="Bring evidence. Not traffic." aside={<span className="limit-chip">No endpoint requests</span>}>
+      Register API metadata, then import request observations you are authorized to inspect. Passive imports never contact registered URLs.
+    </PageHeader>
+    <Notice tone="info" title="Metadata and Active Inspection Separation">A base URL is stored as descriptive metadata for passive observation imports and client-policy design. For active header inspection, use the Inspect API workspace where authorized one-shot probing is performed under strict outbound request limits.</Notice>
+    <div className="api-registry-layout">
+      <section className="panel form-panel">
+        <SectionHeading title="Registered APIs" detail="Saved profiles on this local instance." />
+        {user === null && (
+          <div style={{ marginBottom: '16px' }}>
+            <Notice tone="info" title="Sign In Required to Register APIs">
+              <div>API profiles and telemetry are privately isolated to your user account. Please sign in or create an account to register APIs and import request observations.</div>
+              {(onShowAuth || onNavigate) && (
+                <div style={{ marginTop: '10px' }}>
+                  <button
+                    type="button"
+                    className="button button-primary button-sm"
+                    onClick={onShowAuth || (() => onNavigate && onNavigate('auth'))}
+                  >
+                    Sign In / Sign Up →
+                  </button>
+                </div>
+              )}
+            </Notice>
+          </div>
+        )}
+        {!profiles.length ? <EmptyState title="No API profiles yet">Add a profile to organize an authorized observation import.</EmptyState> : <div className="profile-list">{profiles.map((item) => <button className={`profile-row ${profile?.id === item.id ? 'profile-row-active' : ''}`} key={item.id} onClick={() => openProfile(item)} type="button"><strong>{item.name}</strong><span>{item.base_url || 'No base URL'}</span><small>{new Date(item.created_at).toLocaleString()}</small></button>)}</div>}
+        {profileImports.length > 0 && <div className="profile-imports"><h3>Saved imports</h3>{profileImports.map((saved, idx) => <button key={saved.id || `saved-import-${idx}`} type="button" onClick={async () => { try { const loaded = await api.getObservationImport(saved.id); setPreview(loaded); onAnalyze(loaded.trace); } catch (cause) { setImportError(cause.message); } }}>{saved.observation_count} observations · {saved.source_format.toUpperCase()} · {new Date(saved.created_at).toLocaleDateString()}</button>)}</div>}
+        <form className="form-panel" onSubmit={register}>
+          <h3>Register a profile</h3>
+          {registerError && (
+            <Notice tone="error" title="Profile registration error">
+              <div>{registerError}</div>
+              {(user === null || registerError.toLowerCase().includes('authentication') || registerError.toLowerCase().includes('sign in')) && (onShowAuth || onNavigate) && (
+                <div style={{ marginTop: '10px' }}>
+                  <button
+                    type="button"
+                    className="button button-secondary button-sm"
+                    onClick={onShowAuth || (() => onNavigate && onNavigate('auth'))}
+                  >
+                    Sign In / Sign Up →
+                  </button>
+                </div>
+              )}
+            </Notice>
+          )}
+          <div className="field-group"><label htmlFor="api-name">API name</label><input id="api-name" maxLength="120" required value={name} onChange={(event) => setName(event.target.value)} placeholder="Payments API" /></div>
+          <div className="field-group"><label htmlFor="api-url">Base URL <span className="field-hint">Optional metadata, never requested</span></label><input id="api-url" maxLength="2048" value={baseUrl} onChange={(event) => setBaseUrl(event.target.value)} placeholder="https://api.example.test" /></div>
+          <div className="field-group"><label htmlFor="api-notes">Notes</label><textarea id="api-notes" maxLength="2000" value={notes} onChange={(event) => setNotes(event.target.value)} /><p className="field-hint">Keep credentials and secret values out of profile notes.</p></div>
+          <button className="button button-primary" disabled={busy}>Register API</button>
+        </form>
+      </section>
+      <section className="panel form-panel">
+        <SectionHeading
+          title="Import observations"
+          detail={profile ? `For ${profile.name}` : 'Choose or register an API profile first.'}
+          action={profile && (
+            <button
+              type="button"
+              className="btn-danger btn-sm"
+              onClick={() => handleDeleteProfile(profile.id)}
+              disabled={busy}
+            >
+              Delete Profile
+            </button>
+          )}
+        />
+        {profile ? <form className="form-panel" onSubmit={prepareImport}>
+          <div className="field-group"><label htmlFor="observation-file">CSV or JSON file · 256 KiB max</label><input id="observation-file" type="file" accept=".csv,.json,text/csv,application/json" onChange={async (event) => { const file = event.target.files?.[0]; if (!file) return; setPreview(null); setMessage(''); if (file.size > 256 * 1024) { setFileText(''); setImportError('Import files are limited to 256 KiB. Choose a smaller CSV or JSON file.'); return; } setImportError(''); setFormat(file.name.toLowerCase().endsWith('.json') ? 'json' : 'csv'); setFileText(await file.text()); }} /></div>
+          <div className="field-group"><label htmlFor="import-format">Format</label><select id="import-format" value={format} onChange={(event) => setFormat(event.target.value)}><option value="csv">CSV</option><option value="json">JSON</option></select></div>
+          <fieldset className="parameter-fieldset"><legend>Field and outcome mapping</legend><div className="form-grid">
+            <div className="field-group"><label htmlFor="map-time">Timestamp field</label><input id="map-time" value={timeField} onChange={(event) => setTimeField(event.target.value)} /></div>
+            <div className="field-group"><label htmlFor="map-status">HTTP status field</label><input id="map-status" value={statusField} onChange={(event) => setStatusField(event.target.value)} /></div>
+            <div className="field-group"><label htmlFor="map-outcome">Explicit outcome field</label><input id="map-outcome" value={outcomeField} onChange={(event) => setOutcomeField(event.target.value)} /></div>
+            <div className="field-group"><label htmlFor="map-accepted">Accepted status codes</label><input id="map-accepted" value={acceptedCodes} onChange={(event) => setAcceptedCodes(event.target.value)} /></div>
+            <div className="field-group"><label htmlFor="map-rejected">Rejected status codes</label><input id="map-rejected" value={rejectedCodes} onChange={(event) => setRejectedCodes(event.target.value)} /></div>
+          </div></fieldset>
+          <p className="field-hint">Required columns: timestamp and either accepted (true/false) or status (default accepted: 200, 201, 202, 204; rejected: 429). ISO 8601 must include a timezone. Numeric timestamps are milliseconds.</p>
+          {importError && <Notice tone="error" title="Import could not be prepared">{importError}</Notice>}{message && <Notice tone="success">{message}</Notice>}
+          <button className="button button-primary" disabled={busy || !fileText}>{busy ? 'Validating…' : 'Preview and validate'}</button>
+        </form> : <EmptyState title="Select a profile">Register an API or choose one from the list.</EmptyState>}
+        {preview && <div className="page-stack import-preview"><SectionHeading title="Validated preview" detail={`${preview.records.length} observations · elapsed timestamps · approved rate-limit headers only`} />
+          <div className="table-scroll"><table className="data-table"><thead><tr><th>Request</th><th>Elapsed</th><th>HTTP status</th><th>Outcome</th><th>Rate-limit headers</th></tr></thead><tbody>{preview.records.slice(0, 100).map((row, index) => <tr key={`${row.requestId}-${index}`}><td><code>{row.requestId}</code></td><td>{row.timestampMs} ms</td><td>{row.status ?? '—'}</td><td>{row.accepted ? 'Accepted' : 'Rejected'}</td><td><code>{Object.entries(row.headers).map(([key, value]) => `${key}: ${value}`).join(' · ') || '—'}</code></td></tr>)}</tbody></table></div>
+          <p className="field-hint">Showing up to 100 rows. Other headers and request/response payloads are discarded. HTTP status does not prove the rejection was caused by rate limiting.</p>
+          <button className="button button-primary" type="button" disabled={busy} onClick={saveImport}>Confirm import and analyze trace</button>
+        </div>}
+      </section>
+    </div>
+  </div>;
+}

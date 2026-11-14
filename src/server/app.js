@@ -1,0 +1,141 @@
+import express from 'express';
+import helmet from 'helmet';
+import cookieParser from 'cookie-parser';
+import { CLIENT_BUILD_DIRECTORY } from './config.js';
+import { DatabaseCapacityError, DatabaseOperationError } from '../db/errors.js';
+import { API_LIMITS } from './validation.js';
+import { ApiError } from './errors.js';
+import { createV1Router } from './routes/v1.js';
+import { createOriginGuard, createRequestGuards } from './security.js';
+import { createAuthMiddleware } from './auth/middleware.js';
+import { createEmailService } from './auth/email.js';
+import { createMemoryRateLimitStore, createSharedRateLimitStore } from './auth/rate-limit-store.js';
+
+export function createApp({
+  repository,
+  benchmarkRunner,
+  allowedOrigins = ['http://127.0.0.1:3000', 'http://127.0.0.1:5173', 'http://localhost:3000', 'http://localhost:5173', 'http://[::1]:3000', 'http://[::1]:5173'],
+  frontendOrigin = null,
+  publicOrigin = null,
+  emailConfig = null,
+  emailService = null,
+  requestGuardOptions,
+  serveClient = false,
+  clientBuildDirectory = CLIENT_BUILD_DIRECTORY,
+  trustProxy = false,
+  accessMode = 'local-only',
+} = {}) {
+  const app = express();
+  app.disable('x-powered-by');
+  if (trustProxy) {
+    app.set('trust proxy', typeof trustProxy === 'boolean' ? 1 : trustProxy);
+  } else {
+    app.disable('trust proxy');
+  }
+  app.use(helmet());
+  app.use(cookieParser());
+  app.use((_request, response, next) => {
+    response.set('Cache-Control', 'no-store');
+    next();
+  });
+  const guards = createRequestGuards(requestGuardOptions);
+  const resolvedEmailService = emailService ?? createEmailService({
+    publicOrigin: publicOrigin ?? frontendOrigin ?? 'http://127.0.0.1:5173',
+    emailConfig,
+    accessMode,
+  });
+  const authMiddleware = repository
+    ? createAuthMiddleware(repository, {
+      rateLimitStore: accessMode === 'hosted'
+        ? createSharedRateLimitStore({ repository })
+        : createMemoryRateLimitStore(),
+    })
+    : null;
+
+  const handleHealth = (_request, response) => response.json({ status: 'ok' });
+  const handleReady = async (_request, response) => {
+    try {
+      if (repository) await repository.checkReady();
+      response.json({ status: 'ready' });
+    } catch {
+      response.status(503).json({ status: 'unavailable' });
+    }
+  };
+
+  app.get('/health', handleHealth);
+  app.get('/api/health', handleHealth);
+  app.get('/ready', handleReady);
+  app.get('/api/ready', handleReady);
+  const jsonParser = express.json({ limit: API_LIMITS.maxJsonBodyBytes, strict: true, inflate: false });
+  const boundedRawParser = express.raw({ limit: API_LIMITS.maxJsonBodyBytes, inflate: false, type: () => true });
+  app.use('/api/v1', (request, response, next) => {
+    const hasBody = Number(request.headers['content-length'] ?? 0) > 0 || request.headers['transfer-encoding'] !== undefined;
+    if (!hasBody) return next();
+    return (request.is('application/json') ? jsonParser : boundedRawParser)(request, response, next);
+  });
+  app.use('/api/v1', createOriginGuard(allowedOrigins));
+  if (authMiddleware) {
+    app.use('/api/v1', authMiddleware.authenticate);
+    // Must run after authenticate: the check only applies to requests that
+    // present a session cookie, and OAuth callbacks are GET requests.
+    app.use('/api/v1', authMiddleware.verifyCsrf);
+  }
+  app.use('/api/v1', guards.generalMiddleware);
+  app.use('/api/v1', guards.expensiveMiddleware);
+  app.use('/api/v1', (request, _response, next) => {
+    if (request.method !== 'POST') return next();
+    const hasBody = Number(request.headers['content-length'] ?? 0) > 0 || request.headers['transfer-encoding'] !== undefined;
+    // Body-less POSTs (sign-out, benchmarks) are valid and carry no content
+    // type. Only a supplied body must be JSON.
+    if (hasBody && !request.is('application/json')) {
+      return next(new ApiError(415, 'UNSUPPORTED_MEDIA', 'POST requests with a body must use application/json'));
+    }
+    return next();
+  });
+  app.use('/api/v1', createV1Router({
+    repository,
+    ...(benchmarkRunner ? { benchmarkRunner } : {}),
+    authMiddleware,
+    allowedOrigins,
+    frontendOrigin,
+    publicOrigin,
+    emailService: resolvedEmailService,
+  }));
+  if (serveClient) {
+    app.use(express.static(clientBuildDirectory, { dotfiles: 'deny', fallthrough: true, index: false, maxAge: '1h' }));
+    app.use((request, response, next) => {
+      if (request.method !== 'GET' || /^\/api(?:\/|$)/.test(request.path) || !request.accepts('html')) {
+        next();
+        return;
+      }
+      response.sendFile('index.html', { root: clientBuildDirectory, headers: { 'Cache-Control': 'no-cache' } }, (error) => {
+        if (error) next(error);
+      });
+    });
+  }
+  app.use((_request, _response, next) => next(new ApiError(404, 'NOT_FOUND', 'Route not found')));
+  app.use((error, _request, response, next) => {
+    if (response.headersSent) return next(error);
+    if (error instanceof ApiError) {
+      return response.status(error.status).json({ error: { code: error.code, message: error.message } });
+    }
+    if (error instanceof DatabaseOperationError) {
+      return response.status(503).json({ error: { code: 'DATABASE_UNAVAILABLE', message: 'The database is unavailable or not ready to serve this request' } });
+    }
+    if (error instanceof DatabaseCapacityError) {
+      return response.status(503).json({ error: { code: 'STORAGE_CAPACITY_REACHED', message: 'The local record capacity is full; operator maintenance is required' } });
+    }
+    if (error?.type === 'entity.too.large') {
+      return response.status(413).json({ error: { code: 'PAYLOAD_TOO_LARGE', message: `JSON body exceeds ${API_LIMITS.maxJsonBodyBytes} bytes` } });
+    }
+    if (error?.type === 'entity.parse.failed' || error instanceof SyntaxError) {
+      return response.status(400).json({ error: { code: 'MALFORMED_JSON', message: 'Request body must be valid JSON' } });
+    }
+    if (error?.type === 'encoding.unsupported' || error?.type === 'charset.unsupported') {
+      return response.status(415).json({ error: { code: 'UNSUPPORTED_MEDIA', message: 'Unsupported request encoding or character set' } });
+    }
+    process.stderr.write('Unexpected request failure; internal details withheld\n');
+    return response.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'An unexpected error occurred' } });
+  });
+  return app;
+}
