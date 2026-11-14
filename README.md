@@ -1,47 +1,58 @@
 # LimitScope
 
-LimitScope is a simulation-first tool for comparing predefined rate-limiting models, finding models that produce indistinguishable observations, and selecting experiments that may distinguish them.
+**Explore how API rate limits behave, compare plausible algorithms, and test client pacing in simulation.**
 
-Phase 0 established the project foundation. Phase 1 implements a deterministic virtual clock and five rate-limiter models. Phase 2 adds bounded trace generation, optional seeded observation noise, and independent reference implementations. Phase 3 adds bounded finite-grid inference and ambiguity reporting. Phase 4 adds deterministic simulated-experiment selection and a fixed-seed benchmark runner. Phase 5 adds a bounded Express API and PostgreSQL persistence. Phase 6 adds the React dashboard. Later work adds email/password and Google authentication, Prisma-managed migrations, hosted-mode configuration, and readiness gates.
+LimitScope is a simulation-first rate-limit analysis project for developers who need to understand throttling from observable request outcomes. It replays a trace against a finite set of candidate algorithms and parameters, shows which candidates fit, and makes uncertainty visible when more than one explanation produces the same observations.
 
-## Requirements
+> **Project status:** An experimental project under active development, not production-ready. The [production-readiness audit](docs/audits/production-readiness-audit.md) documents known security, correctness, and operational issues. Do not rely on generated client policies or enable active inspection in production until the relevant findings are resolved and verified.
 
-- Node.js 22.13 or later in the 22.x line, or 24 or later
+## Why LimitScope?
+
+An API may say “100 requests per minute” without explaining whether it counts requests in fixed windows, rolling windows, or a bucket that gradually refills. Those choices affect how a client should handle bursts and retries. LimitScope lets you explore the possibilities with controlled virtual workloads and observations you are authorized to use.
+
+For example, if a trace contains a burst followed by a pause, several rate-limiter configurations may fit the same accepted and rejected requests. LimitScope reports all tied-best candidates and can rank simulated follow-up schedules by how well their predicted outcomes separate those candidates. The result is evidence to investigate—not proof of the provider's implementation.
+
+## What it can do
+
+- **Simulate five models:** fixed window, sliding log, sliding counter, token bucket, and leaky bucket, using a deterministic virtual clock.
+- **Generate and import traces:** create bounded virtual workloads or import authorized CSV/JSON request observations. Passive imports do not contact the registered API.
+- **Compare candidates:** replay observations across a caller-defined parameter grid and rank candidates by agreement with the observed outcomes.
+- **Explain ambiguity:** show tied models, tied parameter configurations, and candidates with identical prediction sequences.
+- **Select simulated experiments:** compare bounded follow-up schedules by the candidate pairs they may distinguish. This step sends no network traffic.
+- **Explore client policies:** generate pacing and cooldown suggestions and compare a paced workload with an unpaced workload in virtual time. Known correctness issues are listed in the audit.
+- **Inspect an authorized API optionally:** send a bounded one-shot request or controlled observation run only when explicitly enabled. This feature is disabled by default, including an additional hosted-mode gate, and has known safety issues; see the audit before use.
+- **Use a web dashboard:** React workspaces connect to an Express API backed by PostgreSQL, with account and profile support.
+
+## How the analysis works
+
+1. **Choose evidence.** Generate a simulation trace or import request timestamps and accepted/rejected outcomes.
+2. **Define a search space.** Select models and finite parameter values to compare.
+3. **Run inference.** Each candidate replays the observed timestamps. Its fit score is the fraction of decisions matching the trace.
+4. **Review uncertainty.** A tie can mean the available observations do not distinguish candidates; a unique result is unique only within the supplied grid.
+5. **Explore next steps.** Rank simulated follow-up schedules or compare a proposed pacing interval in the policy simulator.
+
+The fit score is a **heuristic, not a probability or guarantee**. A parameter absent from the search grid cannot be recovered. Noise, shared quotas, changing provider behavior, and insufficient observations can all affect results. See [inference](docs/inference.md) and [experiment selection](docs/experiment-selection.md) for the exact method and limits.
+
+## Quick start
+
+### Prerequisites
+
+- Node.js **22.13 or later in the 22.x line**, or **24 or later**
 - npm
-- PostgreSQL 16 or later for persistence and database-backed tests
+- PostgreSQL 16 or later
 
-## Setup and checks
+### 1. Install and configure
 
 ```sh
+git clone https://github.com/Faizan-902/LimitScope.git
+cd LimitScope
 npm ci
-npx prisma generate
-npm test
-npm run test:frontend
-npm run lint
-npm run build
-npm audit --audit-level=high
-npm run benchmark
+cp .env.example .env
 ```
 
-Database-backed tests never fall back to `DATABASE_URL`. Set
-`LIMITSCOPE_TEST_DATABASE_URL` to a disposable database whose name clearly
-contains a test marker (for example `limitscope_test`) before running them; the
-guard rejects development/production-looking names. Without that variable the
-database tests skip. Importing Prisma loads the project `.env`, so this explicit
-guard is what keeps `npm test` from writing to the development database.
+Create a local PostgreSQL database and role, then edit `.env` and set `DATABASE_URL` and `DIRECT_URL` to that database. The example file contains placeholders; do not commit real credentials. The repository is private, so cloning requires access.
 
-Apply the Prisma schema to the test database before running the suite:
-
-```sh
-DATABASE_URL='postgresql://…/limitscope_test' \
-DIRECT_URL='postgresql://…/limitscope_test' \
-npx prisma migrate deploy
-LIMITSCOPE_TEST_DATABASE_URL='postgresql://…/limitscope_test' npm test
-```
-
-## Run the API locally
-
-Install PostgreSQL and create a local database and role. Copy `.env.example` to `.env`, then set `DATABASE_URL` and `DIRECT_URL` to PostgreSQL URLs for that database. Prisma migrations in `prisma/migrations/` are the only authoritative schema path; the retired SQL runner fails without touching the database.
+### 2. Set up the database and start the API
 
 ```sh
 npx prisma generate
@@ -50,86 +61,86 @@ npx prisma migrate status
 npm start
 ```
 
-The server listens on `127.0.0.1:3000` by default. `npm start` fails closed if PostgreSQL is unavailable or any required Prisma migration is missing, unfinished, or rolled back. See [docs/api.md](docs/api.md) for route examples, bounds, and retrieval behavior. The API supports only predefined simulations and does not accept arbitrary executable input.
+The API listens on `127.0.0.1:3000` by default. Local-only mode rejects non-loopback bindings. Startup checks database availability and required Prisma migrations.
 
-In a second terminal, start the Vite dashboard:
+### 3. Start the dashboard
+
+In a second terminal:
 
 ```sh
 npm run dev
 ```
 
-Open **http://127.0.0.1:5173** in your browser. Do not open `src/client/index.html` as a file; the React app needs to be served by Vite. Vite proxies `/api` to the local Express server on port `3000`; the browser uses only the API and never connects to PostgreSQL. If the API is stopped, the dashboard remains visible and shows a generic service-unavailable message. See [docs/dashboard.md](docs/dashboard.md) for page behavior and supported result retrieval.
+Open [http://127.0.0.1:5173](http://127.0.0.1:5173). Do not open `src/client/index.html` as a file; Vite must serve it. Vite proxies `/api` requests to the local API. The browser does not connect directly to PostgreSQL.
 
-## Production-mode local operation
+### Try a simulation
 
-Build the React client, apply Prisma migrations, then start Express in production mode with `NODE_ENV=production` and `LIMITSCOPE_ACCESS_MODE=local-only`. Express serves the built client and API on the same loopback origin. It rejects non-loopback host bindings. Authentication is enabled locally as well; email delivery uses a captured mock transport when SMTP is not configured.
+Open **Simulation**, choose a model and workload, then select **Generate trace**. Open **Inference** to compare that trace against candidate models. You can also register a profile and import existing observations through **API observations**; account sign-in is required for profiles and imports.
+
+For a quick API check while the server is running:
 
 ```sh
+curl -X POST http://127.0.0.1:3000/api/v1/simulations \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "fixed-window",
+    "parameters": { "limit": 2, "windowMs": 1000 },
+    "requestCount": 4,
+    "durationMs": 1500,
+    "workload": { "type": "sequential", "interArrivalMs": 500 }
+  }'
+```
+
+The response contains a saved run ID, its configuration, and an observable trace. For request and response schemas, see the [API documentation](docs/api.md).
+
+## Safety and scope
+
+Use observations and active inspection only for systems you are authorized to test. Simulations and experiment selection run locally without contacting a target. Active inspection is a separate opt-in workflow, disabled by default; hosted mode requires a second explicit enablement flag. The implementation applies request budgets and destination checks, but the audit identifies gaps that must be addressed before enabling it for production use.
+
+Hosted mode requires an exact HTTPS `APP_ORIGIN`, PostgreSQL and SMTP configuration, and deployment-level abuse controls. General API limits are per instance. Review [security and operations](docs/security-and-operations.md) and the [audit](docs/audits/production-readiness-audit.md) before any remote deployment.
+
+## Development and verification
+
+```sh
+npm test
+npm run test:frontend
+npm run lint
 npm run build
-NODE_ENV=production LIMITSCOPE_ACCESS_MODE=local-only npx prisma migrate deploy
-NODE_ENV=production LIMITSCOPE_ACCESS_MODE=local-only npm start
+npm audit --audit-level=high
+npm run benchmark
 ```
 
-## Hosted deployment
-
-Hosted mode requires `LIMITSCOPE_ACCESS_MODE=hosted`, an exact HTTPS
-`APP_ORIGIN` (no path or trailing slash), and complete SMTP settings:
-`SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE`, `SMTP_USER`, `SMTP_PASSWORD`, and
-`EMAIL_FROM`. Startup rejects missing or malformed values. Email links are built
-from `APP_ORIGIN`; there is no localhost or `VERCEL_URL` fallback.
-
-`DATABASE_URL` is the pooled runtime URL and `DIRECT_URL` is the direct Prisma
-migration/status URL. Use `sslmode=verify-full` for Neon examples. Apply and
-verify migrations before promoting a deployment:
+Database-backed tests require an **explicit disposable test database**. They skip when `LIMITSCOPE_TEST_DATABASE_URL` is unset and never fall back to `DATABASE_URL`. Apply migrations to the test database first:
 
 ```sh
+DATABASE_URL='postgresql://…/limitscope_test' \
+DIRECT_URL='postgresql://…/limitscope_test' \
 npx prisma migrate deploy
-npx prisma migrate status
+LIMITSCOPE_TEST_DATABASE_URL='postgresql://…/limitscope_test' npm test
 ```
 
-Set `APP_ORIGIN` for each preview/custom domain you actually use; preview
-hostnames are not inferred automatically. The general API limiter and
-concurrency gate remain per-instance, so put global abuse limits at the platform
-edge. See [docs/security-and-operations.md](docs/security-and-operations.md)
-before operating a remote deployment.
+The benchmark uses 11 fixed synthetic trials and reports ambiguity as well as whether the true model appears among tied-best candidates. Its results describe those fixtures, not accuracy across real-world APIs. See [benchmark methodology](docs/experiment-selection.md#reproducible-benchmark).
 
-## Project structure
+## Architecture
 
-- `src/simulation/clock.js` — deterministic virtual time
-- `src/simulation/limiters/` — the five isolated limiter implementations and factory
-- `src/simulation/reference-models/` — independent implementations used to check limiter decisions
-- `src/simulation/trace-generation.js` — bounded workload generation, trace validation, and separate ground-truth access
-- `src/simulation/inference.js` — bounded finite-grid scoring using only observable trace data
-- `src/simulation/experiment-selection.js` — bounded follow-up schedules scored by candidate separation
-- `src/simulation/benchmark.js` — seeded inference benchmark and metric summaries
-- `src/simulation/run-benchmarks.js` — JSON stdout and readable stderr benchmark command
-- `src/server/` — loopback runtime config, request guards, Express app, versioned routes, validation, and safe JSON errors
-- `src/db/` — bounded PostgreSQL pool, repositories, transactions, and readiness checks
-- `prisma/schema.prisma` and `prisma/migrations/` — authoritative Prisma schema and migration history (`_prisma_migrations`)
-- `src/client/src/` — React workspaces, reusable trace/search components, API client, and responsive styles
-- `src/server/observations.js` — bounded CSV/JSON normalization for authorized API observations; registered URLs are never contacted
-- `vite.config.js` — Vite development proxy, frontend build, and Vitest setup
-- `tests/frontend/` — dashboard interaction and API payload tests
-- `docs/dashboard.md` — frontend data flow, available history, and limitations
-- `docs/api.md` — API schemas, limits, configuration, and local operation
-- `docs/architecture.md` — module boundaries and phase plan
-- `docs/rate-limiter-models.md` — parameters, algorithms, and boundary semantics
-- `docs/trace-generation.md` — trace schema, workload schedules, noise, and resource limits
-- `docs/safety.md` — safety requirements and enforcement status
-- `tests/` — Node.js built-in test runner tests
-- `.github/workflows/ci.yml` — Node.js 22/24 matrix, PostgreSQL 16, Prisma validate/deploy/status, fresh-database migration proof, audit, lint, frontend build, and benchmark smoke run
-- `.vercelignore` — excludes local env files and private key material from Vercel uploads
+```text
+React dashboard → Express API → simulation / inference / experiment selection
+                         ↘ PostgreSQL via Prisma
+```
 
-See [docs/rate-limiter-models.md](docs/rate-limiter-models.md) for the public simulation interface and model details.
+Development began with Phase 0 project foundations; the [architecture notes](docs/architecture.md) describe the subsequent phases. The simulation core is independent of the web server, database, and network. Prisma migrations in `prisma/migrations/` are authoritative.
 
-See [docs/inference.md](docs/inference.md) for candidate search, scoring, ambiguity semantics, and inference limits.
+| Location | Responsibility |
+| --- | --- |
+| `src/simulation/` | Virtual clock, limiter models, traces, inference, experiments, benchmarks, and policy simulation |
+| `src/server/` | API, validation, authentication, observation imports, and optional inspection guards |
+| `src/db/`, `prisma/` | Persistence, repositories, schema, and migrations |
+| `src/client/` | React dashboard and API client |
+| `tests/` | Backend, frontend, and database integration tests |
+| `docs/` | Detailed behavior, operations, and production-readiness audit |
 
-See [docs/experiment-selection.md](docs/experiment-selection.md) for experiment scoring, benchmark methodology, and metric definitions. Run `npm run --silent benchmark` to emit reproducible machine-readable benchmark results and a readable summary.
+Explore the [model semantics](docs/rate-limiter-models.md), [trace format](docs/trace-generation.md), [dashboard guide](docs/dashboard.md), and [architecture notes](docs/architecture.md).
 
-See [docs/security-and-operations.md](docs/security-and-operations.md) for access modes, rate limits, storage caps, Prisma migrations/readiness, hosted email, PostgreSQL roles, ownership backfill options, retention guidance, backup/recovery, and known operational limits.
+## License
 
-The API observations workspace stores local API profiles and imports user-provided CSV/JSON observations. Base URLs are descriptive metadata only. See [docs/api-observations.md](docs/api-observations.md) for accepted formats, routes, limits, and privacy behavior.
-
-## Development phases
-
-See [docs/architecture.md](docs/architecture.md). Work on each phase begins only after explicit authorization.
+MIT License. Copyright © 2026 Mohd Faizan Khan. See [LICENSE](LICENSE).
