@@ -10,6 +10,20 @@ import { performOneShotInspection } from '../src/server/inspection/inspector.js'
 import { createSharedRateLimitStore } from '../src/server/auth/rate-limit-store.js';
 import { requireTestDatabase } from './support/test-database.js';
 
+function validHostedEnvironment() {
+  return {
+    LIMITSCOPE_ACCESS_MODE: 'hosted',
+    APP_ORIGIN: 'https://limitscope.vercel.app',
+    NODE_ENV: 'production',
+    SMTP_HOST: 'smtp.example.test',
+    SMTP_PORT: '587',
+    SMTP_SECURE: 'false',
+    SMTP_USER: 'mailer',
+    SMTP_PASSWORD: 'placeholder-password',
+    EMAIL_FROM: 'LimitScope <no-reply@example.test>',
+  };
+}
+
 test('Vercel configuration: vercel.json is present, valid JSON, and specifies correct routing', () => {
   assert.ok(existsSync('vercel.json'), 'vercel.json must exist in root');
   const raw = readFileSync('vercel.json', 'utf8');
@@ -22,7 +36,7 @@ test('Vercel configuration: vercel.json is present, valid JSON, and specifies co
 
   // Verify function configuration
   assert.ok(config.functions?.['api/index.js'], 'api/index.js function must be configured');
-  assert.equal(config.functions['api/index.js'].maxDuration, 15);
+  assert.equal(config.functions['api/index.js'].maxDuration, 300);
   assert.equal(config.functions['api/index.js'].memory, 1024);
 
   // Verify rewrites
@@ -77,17 +91,7 @@ test('Vercel handler: api/index.js exports a callable handler and serves health 
 
 test('Hosted mode configuration: enforces HTTPS origins, validates APP_ORIGIN, and rejects wildcards', () => {
   // 1. Valid hosted config
-  const validHosted = readRuntimeConfig({
-    LIMITSCOPE_ACCESS_MODE: 'hosted',
-    APP_ORIGIN: 'https://limitscope.vercel.app',
-    NODE_ENV: 'production',
-    SMTP_HOST: 'smtp.example.test',
-    SMTP_PORT: '587',
-    SMTP_SECURE: 'false',
-    SMTP_USER: 'mailer',
-    SMTP_PASSWORD: 'placeholder-password',
-    EMAIL_FROM: 'LimitScope <no-reply@example.test>',
-  });
+  const validHosted = readRuntimeConfig(validHostedEnvironment());
   assert.equal(validHosted.accessMode, 'hosted');
   assert.equal(validHosted.appOrigin, 'https://limitscope.vercel.app');
   assert.ok(validHosted.allowedOrigins.includes('https://limitscope.vercel.app'));
@@ -118,8 +122,12 @@ test('Hosted mode configuration: enforces HTTPS origins, validates APP_ORIGIN, a
     () => readAllowedOrigins('https://limitscope.vercel.app, *', { accessMode: 'hosted' }),
     /exact HTTPS origins/
   );
+  assert.throws(
+    () => readAllowedOrigins('http://127.0.0.1:5173', { accessMode: 'hosted' }),
+    /exact HTTPS origins/
+  );
 
-  // 5. APP_ORIGIN is required in hosted mode; VERCEL_URL is not a silent fallback.
+  // 5. A platform preview URL is accepted only in the Vercel Preview environment.
   assert.throws(
     () => readRuntimeConfig({
       LIMITSCOPE_ACCESS_MODE: 'hosted',
@@ -128,6 +136,31 @@ test('Hosted mode configuration: enforces HTTPS origins, validates APP_ORIGIN, a
     }),
     /APP_ORIGIN is required in hosted mode/,
   );
+
+  const preview = readRuntimeConfig({
+    ...validHostedEnvironment(),
+    APP_ORIGIN: undefined,
+    VERCEL: '1',
+    VERCEL_ENV: 'preview',
+    VERCEL_URL: 'limitscope-preview-abc.vercel.app',
+  });
+  assert.equal(preview.appOrigin, 'https://limitscope-preview-abc.vercel.app');
+  assert.equal(preview.publicOrigin, preview.appOrigin);
+  assert.ok(preview.allowedOrigins.includes(preview.appOrigin));
+
+  const explicit = readRuntimeConfig({
+    ...validHostedEnvironment(), VERCEL: '1', VERCEL_ENV: 'preview', VERCEL_URL: 'other.vercel.app',
+  });
+  assert.equal(explicit.appOrigin, 'https://limitscope.vercel.app');
+
+  for (const hostname of ['limitscope.vercel.app.evil.test', 'limitscope.vercel.app/path', 'localhost', 'https://limitscope.vercel.app']) {
+    assert.throws(() => readRuntimeConfig({
+      ...validHostedEnvironment(), APP_ORIGIN: undefined, VERCEL: '1', VERCEL_ENV: 'preview', VERCEL_URL: hostname,
+    }), /APP_ORIGIN is required in hosted mode/);
+  }
+  assert.throws(() => readRuntimeConfig({
+    ...validHostedEnvironment(), APP_ORIGIN: undefined, VERCEL: '1', VERCEL_ENV: 'production', VERCEL_URL: 'limitscope.vercel.app',
+  }), /APP_ORIGIN is required in hosted mode/);
 });
 
 test('Neon PostgreSQL SSL validation: accepts sslmode=require and sslmode=verify-full', () => {
@@ -161,6 +194,7 @@ test('Durable distributed concurrency lease: acquires and releases across instan
     const firstAcquire = await repo.acquireConcurrencyLease({ leaseKey, ttlMs: 5000 });
     assert.equal(firstAcquire.allowed, true);
     assert.equal(firstAcquire.durable, true);
+    assert.ok(firstAcquire.ownerToken);
 
     // 2. Second concurrent acquire while active must be rejected
     const secondAcquire = await repo.acquireConcurrencyLease({ leaseKey, ttlMs: 5000 });
@@ -168,14 +202,24 @@ test('Durable distributed concurrency lease: acquires and releases across instan
     assert.ok(secondAcquire.remainingTtlMs > 0);
 
     // 3. Release lease
-    await repo.releaseConcurrencyLease({ leaseKey });
+    assert.equal(await repo.releaseConcurrencyLease({ leaseKey, ownerToken: firstAcquire.ownerToken }), true);
 
     // 4. Can acquire again after release
     const thirdAcquire = await repo.acquireConcurrencyLease({ leaseKey, ttlMs: 5000 });
     assert.equal(thirdAcquire.allowed, true);
 
     // Clean up
-    await repo.releaseConcurrencyLease({ leaseKey });
+    assert.equal(await repo.releaseConcurrencyLease({ leaseKey, ownerToken: firstAcquire.ownerToken }), false);
+    assert.equal(await repo.renewConcurrencyLease({ leaseKey, ownerToken: thirdAcquire.ownerToken, ttlMs: 5000 }), true);
+    assert.equal(await repo.releaseConcurrencyLease({ leaseKey, ownerToken: thirdAcquire.ownerToken }), true);
+    const expired = await repo.acquireConcurrencyLease({ leaseKey, ttlMs: 5000, now: 100000 });
+    assert.equal(expired.allowed, true);
+    const replacement = await repo.acquireConcurrencyLease({ leaseKey, ttlMs: 5000, now: 106000 });
+    assert.equal(replacement.allowed, true);
+    assert.equal(await repo.releaseConcurrencyLease({ leaseKey, ownerToken: expired.ownerToken }), false);
+    assert.equal(await repo.renewConcurrencyLease({ leaseKey, ownerToken: expired.ownerToken, ttlMs: 5000, now: 106000 }), false);
+    assert.equal(await repo.renewConcurrencyLease({ leaseKey, ownerToken: replacement.ownerToken, ttlMs: 5000, now: 106000 }), true);
+    assert.equal(await repo.releaseConcurrencyLease({ leaseKey, ownerToken: replacement.ownerToken }), true);
   } finally {
     await prisma.requestBudget.deleteMany({ where: { scopeKey: leaseKey } }).catch(() => {});
     await disconnectPrisma();

@@ -77,6 +77,7 @@ export function createSharedRateLimitStore({
       return {
         allowed: result?.allowed === true,
         limit,
+        remaining: Math.max(0, limit - (result?.current ?? limit)),
         resetAt: windowStartMs + windowMs,
       };
     },

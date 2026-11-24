@@ -37,6 +37,7 @@ test('repository refuses a new row at its local storage cap without deleting exi
   const repository = createRepositories(pool, { storageLimits: { simulation_runs: 1 } });
   await assert.rejects(repository.createSimulation({
     id: '00000000-0000-4000-8000-000000000001',
+    userId: '00000000-0000-4000-8000-000000000002',
     model: 'fixed-window',
     parameters: { limit: 1, windowMs: 100 },
     trace: { observations: [] },

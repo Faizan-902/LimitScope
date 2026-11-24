@@ -33,9 +33,7 @@ export function readAllowedOrigins(value, { accessMode = 'local-only' } = {}) {
     try {
       const parsed = new URL(origin);
       if (accessMode === 'hosted') {
-        const isSecureHttps = parsed.protocol === 'https:';
-        const isDevLoopback = ['http:', 'https:'].includes(parsed.protocol) && isLoopbackHost(parsed.hostname);
-        return (!isSecureHttps && !isDevLoopback)
+        return parsed.protocol !== 'https:'
           || parsed.origin !== origin
           || origin.includes('*');
       }
@@ -69,6 +67,15 @@ function readBoolean(environment, name) {
   return value === 'true';
 }
 
+function previewOrigin(environment) {
+  if (environment.VERCEL !== '1' || environment.VERCEL_ENV !== 'preview') return null;
+  const hostname = environment.VERCEL_URL;
+  if (typeof hostname !== 'string' || hostname.length > 253 || !hostname.endsWith('.vercel.app')) return null;
+  const labels = hostname.split('.');
+  if (labels.length < 3 || labels.some((label) => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) return null;
+  return `https://${hostname}`;
+}
+
 export function readEmailConfig(environment = process.env, { accessMode = 'local-only' } = {}) {
   const configuredHost = typeof environment.SMTP_HOST === 'string' ? environment.SMTP_HOST.trim() : '';
   if (!configuredHost && accessMode !== 'hosted') return null;
@@ -90,7 +97,7 @@ export function readEmailConfig(environment = process.env, { accessMode = 'local
     host,
     port,
     secure,
-    requireTLS: !secure && port === 587,
+    requireTLS: !secure && (accessMode === 'hosted' || port === 587),
     user,
     password,
     from,
@@ -120,19 +127,20 @@ export function readRuntimeConfig(environment = process.env) {
   }
 
   let appOrigin = null;
-  if (accessMode === 'hosted' && !environment.APP_ORIGIN) {
+  const configuredAppOrigin = environment.APP_ORIGIN || (accessMode === 'hosted' ? previewOrigin(environment) : null);
+  if (accessMode === 'hosted' && !configuredAppOrigin) {
     throw new Error('APP_ORIGIN is required in hosted mode');
   }
-  if (environment.APP_ORIGIN) {
+  if (configuredAppOrigin) {
     try {
-      const parsedAppOrigin = new URL(environment.APP_ORIGIN);
-      if (parsedAppOrigin.origin !== environment.APP_ORIGIN) {
+      const parsedAppOrigin = new URL(configuredAppOrigin);
+      if (parsedAppOrigin.origin !== configuredAppOrigin) {
         throw new Error('APP_ORIGIN must be an exact origin without trailing slash or path');
       }
       if (accessMode === 'hosted' && parsedAppOrigin.protocol !== 'https:') {
         throw new Error('Hosted APP_ORIGIN must use HTTPS');
       }
-      appOrigin = environment.APP_ORIGIN;
+      appOrigin = configuredAppOrigin;
     } catch (error) {
       if (error?.message?.includes('APP_ORIGIN')) throw error;
       throw new Error('APP_ORIGIN must be a valid URL');
@@ -149,8 +157,8 @@ export function readRuntimeConfig(environment = process.env) {
     : [...new Set([...configuredOrigins, applicationOrigin])];
 
   const serveClient = accessMode !== 'hosted' && (nodeEnv === 'production' || environment.SERVE_CLIENT === 'true');
-  // Browser origin that OAuth callbacks return to. APP_ORIGIN is explicit and
-  // wins; otherwise the origin that serves the client is used (Vite in dev).
+  // Browser origin that OAuth callbacks return to. Explicit APP_ORIGIN wins;
+  // Vercel previews use their validated deployment hostname when it is absent.
   const frontendOrigin = appOrigin ?? (accessMode === 'hosted' ? null : (serveClient ? applicationOrigin : 'http://127.0.0.1:5173'));
   const publicOrigin = appOrigin ?? frontendOrigin;
   if (accessMode === 'hosted' && (publicOrigin === null || !publicOrigin.startsWith('https://'))) {

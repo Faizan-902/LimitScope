@@ -2,6 +2,9 @@ export const REQUIRED_PRISMA_MIGRATIONS = Object.freeze([
   '001_create_run_records',
   '002_api_observations',
   '003_auth_and_platform',
+  '004_analysis_ownership',
+  '005_session_activity',
+  '006_lease_ownership',
 ]);
 
 export function assertRequiredMigrations(rows) {

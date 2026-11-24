@@ -47,8 +47,17 @@ export function getDayWindowStart(now = new Date()) {
  * Fails closed if any quota is exhausted or if the database is unavailable.
  */
 export async function reserveOutboundBudget(repository, { profileId, host, count = 1, now = new Date() }) {
-  if (!profileId || !host) {
+  if (typeof profileId !== 'string' || !profileId.trim() || typeof host !== 'string' || !host.trim()) {
     throw new ApiError(400, 'INVALID_BUDGET_SCOPE', 'Profile ID and Host are required to reserve budget');
+  }
+  if (!Number.isSafeInteger(count) || count < 1 || count > OUTBOUND_BUDGETS.maxObservationRun) {
+    throw new ApiError(422, 'INVALID_BUDGET_COUNT', `Outbound reservation count must be an integer from 1 through ${OUTBOUND_BUDGETS.maxObservationRun}`);
+  }
+  if (!(now instanceof Date) || Number.isNaN(now.getTime())) {
+    throw new ApiError(422, 'INVALID_BUDGET_TIME', 'Outbound reservation time must be a valid Date');
+  }
+  if (typeof repository?.checkAndReserveBudgetBatch !== 'function') {
+    throw new ApiError(503, 'BUDGET_STORE_UNAVAILABLE', 'Atomic outbound budget reservation is unavailable');
   }
 
   const hourStart = getHourWindowStart(now);
@@ -67,40 +76,16 @@ export async function reserveOutboundBudget(repository, { profileId, host, count
     { scopeType: 'global', scopeKey: 'global', windowType: 'day', windowStart: dayStart, limit: OUTBOUND_BUDGETS.globalPerDay },
   ];
 
-  if (repository.checkAndReserveBudgetBatch) {
-    const batchResult = await repository.checkAndReserveBudgetBatch(checks, count);
-    if (!batchResult.allowed) {
-      const check = batchResult.failedCheck;
-      const scopeLabel = check.scopeType === 'profile'
-        ? 'this API profile'
-        : check.scopeType === 'host'
-          ? `target host ${check.scopeKey}`
-          : 'the application overall';
-      throw new ApiError(429, 'OUTBOUND_BUDGET_EXHAUSTED',
-        `Outbound request quota exhausted for ${scopeLabel} (${batchResult.current}/${check.limit} in current ${check.windowType}). Retry in the next window.`);
-    }
-  } else {
-    // Fallback for repositories without batch support
-    for (const check of checks) {
-      const reservation = await repository.checkAndReserveBudget({
-        scopeType: check.scopeType,
-        scopeKey: check.scopeKey,
-        windowType: check.windowType,
-        windowStart: check.windowStart,
-        limit: check.limit,
-        increment: count,
-      });
-
-      if (!reservation.allowed) {
-        const scopeLabel = check.scopeType === 'profile'
-          ? 'this API profile'
-          : check.scopeType === 'host'
-            ? `target host ${check.scopeKey}`
-            : 'the application overall';
-        throw new ApiError(429, 'OUTBOUND_BUDGET_EXHAUSTED',
-          `Outbound request quota exhausted for ${scopeLabel} (${reservation.current}/${check.limit} in current ${check.windowType}). Retry in the next window.`);
-      }
-    }
+  const batchResult = await repository.checkAndReserveBudgetBatch(checks, count);
+  if (!batchResult.allowed) {
+    const check = batchResult.failedCheck;
+    const scopeLabel = check.scopeType === 'profile'
+      ? 'this API profile'
+      : check.scopeType === 'host'
+        ? `target host ${check.scopeKey}`
+        : 'the application overall';
+    throw new ApiError(429, 'OUTBOUND_BUDGET_EXHAUSTED',
+      `Outbound request quota exhausted for ${scopeLabel} (${batchResult.current}/${check.limit} in current ${check.windowType}). Retry in the next window.`);
   }
 
   return { success: true, countReserved: count };
@@ -119,8 +104,22 @@ export async function acquireOutboundSlot({ isObservationRun = false, timeoutMs 
     activeOutboundJobs >= MAX_GLOBAL_CONCURRENCY ||
     (isObservationRun && activeObservationRuns >= MAX_OBSERVATION_RUNS)
   );
+  let localHeld = false;
+  const claimLocal = () => {
+    if (needsWait()) return false;
+    activeOutboundJobs += 1;
+    if (isObservationRun) activeObservationRuns += 1;
+    localHeld = true;
+    return true;
+  };
+  const releaseLocal = () => {
+    if (!localHeld) return;
+    localHeld = false;
+    activeOutboundJobs = Math.max(0, activeOutboundJobs - 1);
+    if (isObservationRun) activeObservationRuns = Math.max(0, activeObservationRuns - 1);
+  };
 
-  if (needsWait()) {
+  if (!claimLocal()) {
     if (queuedJobs >= MAX_QUEUE_SIZE) {
       throw new ApiError(429, 'CONCURRENCY_LIMIT_EXCEEDED', 'Outbound request queue is full (maximum 2 jobs pending). Please try again shortly.');
     }
@@ -130,7 +129,7 @@ export async function acquireOutboundSlot({ isObservationRun = false, timeoutMs 
     try {
       await new Promise((resolve, reject) => {
         const interval = setInterval(() => {
-          if (!needsWait()) {
+          if (claimLocal()) {
             clearInterval(interval);
             resolve();
           } else if (Date.now() - startTime >= timeoutMs) {
@@ -146,42 +145,75 @@ export async function acquireOutboundSlot({ isObservationRun = false, timeoutMs 
 
   // Durable distributed lease coordination across serverless function instances
   const durableLeases = [];
-  if (repository?.acquireConcurrencyLease) {
-    const globalLease = await repository.acquireConcurrencyLease({ leaseKey: 'global_outbound', ttlMs });
-    if (!globalLease.allowed) {
-      throw new ApiError(429, 'CONCURRENCY_LIMIT_EXCEEDED', 'Outbound inspection is currently in progress on another serverless instance. Global outbound concurrency is 1.');
-    }
-    durableLeases.push('global_outbound');
-
-    if (isObservationRun) {
-      const obsLease = await repository.acquireConcurrencyLease({ leaseKey: 'observation_run', ttlMs });
-      if (!obsLease.allowed) {
-        await repository.releaseConcurrencyLease({ leaseKey: 'global_outbound' }).catch(() => {});
-        throw new ApiError(429, 'CONCURRENCY_LIMIT_EXCEEDED', 'A controlled observation run is already in progress on another serverless instance. Maximum active observation runs is 1.');
+  try {
+    if (repository?.acquireConcurrencyLease) {
+      const globalLease = await repository.acquireConcurrencyLease({ leaseKey: 'global_outbound', ttlMs });
+      if (!globalLease.allowed) {
+        throw new ApiError(429, 'CONCURRENCY_LIMIT_EXCEEDED', 'Outbound inspection is currently in progress on another serverless instance. Global outbound concurrency is 1.');
       }
-      durableLeases.push('observation_run');
-    }
-  }
+      durableLeases.push({ leaseKey: 'global_outbound', ownerToken: globalLease.ownerToken });
 
-  activeOutboundJobs += 1;
-  if (isObservationRun) {
-    activeObservationRuns += 1;
+      if (isObservationRun) {
+        const obsLease = await repository.acquireConcurrencyLease({ leaseKey: 'observation_run', ttlMs });
+        if (!obsLease.allowed) {
+          throw new ApiError(429, 'CONCURRENCY_LIMIT_EXCEEDED', 'A controlled observation run is already in progress on another serverless instance. Maximum active observation runs is 1.');
+        }
+        durableLeases.push({ leaseKey: 'observation_run', ownerToken: obsLease.ownerToken });
+      }
+    }
+  } catch (error) {
+    try {
+      if (repository?.releaseConcurrencyLease) {
+        for (const lease of durableLeases.reverse()) {
+          await repository.releaseConcurrencyLease(lease).catch(() => {});
+        }
+      }
+    } finally {
+      releaseLocal();
+    }
+    throw error;
   }
 
   let released = false;
-  return async () => {
-    if (released) return;
-    released = true;
-    activeOutboundJobs = Math.max(0, activeOutboundJobs - 1);
-    if (isObservationRun) {
-      activeObservationRuns = Math.max(0, activeObservationRuns - 1);
-    }
-    if (repository?.releaseConcurrencyLease) {
-      for (const leaseKey of durableLeases) {
-        await repository.releaseConcurrencyLease({ leaseKey }).catch(() => {});
+  let leaseLost = false;
+  let renewal = Promise.resolve();
+  const renew = async () => {
+    if (released || leaseLost) return false;
+    for (const lease of durableLeases) {
+      try {
+        if (!await repository.renewConcurrencyLease({ ...lease, ttlMs })) {
+          leaseLost = true;
+          return false;
+        }
+      } catch {
+        leaseLost = true;
+        return false;
       }
     }
+    return true;
   };
+  const timer = durableLeases.length ? setInterval(() => { renewal = renewal.then(renew); }, Math.max(10, Math.floor(ttlMs / 3))) : null;
+  timer?.unref?.();
+  const release = async () => {
+    if (released) return;
+    released = true;
+    if (timer) clearInterval(timer);
+    try {
+      await renewal;
+      if (repository?.releaseConcurrencyLease) {
+        for (const lease of durableLeases) {
+          await repository.releaseConcurrencyLease(lease).catch(() => {});
+        }
+      }
+    } finally {
+      releaseLocal();
+    }
+  };
+  release.assertValid = async () => {
+    await renewal;
+    if (leaseLost || !await renew()) throw new ApiError(503, 'INSPECTION_LEASE_LOST', 'Inspection lease could not be renewed');
+  };
+  return release;
 }
 
 // Backward compatible alias

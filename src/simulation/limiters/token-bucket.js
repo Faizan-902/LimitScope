@@ -7,6 +7,7 @@ export class TokenBucketLimiter extends BaseLimiter {
     const { capacity, refillRatePerSecond } = parameters;
     assertPositiveFinite(capacity, 'capacity');
     assertPositiveFinite(refillRatePerSecond, 'refillRatePerSecond');
+    if (capacity > Number.MAX_SAFE_INTEGER) throw new RangeError('capacity cannot exceed the largest safely representable token count');
     super('token-bucket', { capacity, refillRatePerSecond });
 
     this.tokens = capacity;
@@ -22,7 +23,7 @@ export class TokenBucketLimiter extends BaseLimiter {
     this.lastRefillTimestampMs = timestampMs;
 
     // Tolerance covers arithmetic rounding at a one-token refill boundary only.
-    const roundingTolerance = Number.EPSILON * Math.max(1, this.parameters.capacity, this.tokens) * 4;
+    const roundingTolerance = Number.EPSILON * Math.max(1, this.tokens) * 4;
     const accepted = this.tokens + roundingTolerance >= 1;
     if (accepted) this.tokens = Math.max(0, this.tokens - 1);
 

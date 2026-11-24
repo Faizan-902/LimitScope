@@ -130,3 +130,10 @@ test('selector has no ground-truth or network dependency', async () => {
   assert.doesNotMatch(source, /generateGroundTruth|fetch\(|https?:\/\//);
   assert.match(source, /createLimiter\(candidate\.model, candidate\.parameters\)/);
 });
+
+test('generates schedules after removing poorly fitting candidates', () => {
+  const trace = generateTrace({ model: 'fixed-window', parameters: { limit: 1, windowMs: 1 }, requestCount: 3, durationMs: 2, workload: { type: 'sequential', interArrivalMs: 1 } });
+  const result = selectExperiment({ trace, searchSpace: { 'fixed-window': { limit: [1], windowMs: Array.from({ length: 20 }, (_, index) => index + 1) } } });
+  assert.equal(result.candidateCount, 1);
+  assert.equal(result.testedScheduleCount, 3);
+});

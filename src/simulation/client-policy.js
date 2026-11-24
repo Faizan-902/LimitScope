@@ -9,15 +9,24 @@ export const RECOMMENDATION_TAGS = Object.freeze({
   CONSERVATIVE_DEFAULT: 'Conservative default',
   HYPOTHESIS_DEPENDENT: 'Hypothesis-dependent',
 });
+const MAX_POLICY_DELAY_MS = Math.floor(Number.MAX_SAFE_INTEGER / 2);
+const MAX_RECOMMENDED_QUEUE_SIZE = 1000;
+const MAX_RECOMMENDED_CONCURRENCY = 5;
 
 export function generateClientPolicy({
   profile = {},
   inferenceResult = null,
   latestSnapshot = null,
 } = {}) {
-  const leadingCandidate = inferenceResult?.bestCandidates?.[0] ?? null;
-  const isAmbiguous = inferenceResult?.ambiguity?.modelAmbiguity || inferenceResult?.ambiguity?.bestCandidates?.length > 1;
+  const candidates = Array.isArray(inferenceResult?.bestCandidates) ? inferenceResult.bestCandidates : [];
+  const leadingCandidate = candidates[0] ?? null;
+  const isAmbiguous = candidates.length > 1 || Boolean(inferenceResult?.ambiguity?.modelAmbiguity);
+
   const reportedLimits = latestSnapshot?.extractedLimits ?? {};
+  const safeSeconds = (value) => Number.isFinite(value) && value >= 0 && value <= Math.floor(Number.MAX_SAFE_INTEGER / 1000) ? value : null;
+  const reportedResetSeconds = safeSeconds(reportedLimits.resetSeconds);
+  const reportedRetryAfterSeconds = safeSeconds(reportedLimits.retryAfterSeconds);
+  const reportedLimit = Number.isSafeInteger(reportedLimits.limit) && reportedLimits.limit > 0 ? reportedLimits.limit : null;
 
   // Base parameters
   let windowMs = 60_000; // default 1 minute
@@ -26,39 +35,80 @@ export function generateClientPolicy({
   let modelName = leadingCandidate?.model ?? 'generic';
 
   if (leadingCandidate) {
-    if (leadingCandidate.parameters?.windowMs) {
-      windowMs = leadingCandidate.parameters.windowMs;
-      limitCount = leadingCandidate.parameters.limit ?? limitCount;
-    } else if (leadingCandidate.parameters?.refillRatePerSecond) {
-      refillRatePerSec = leadingCandidate.parameters.refillRatePerSecond;
-      limitCount = leadingCandidate.parameters.capacity ?? 10;
+    const params = leadingCandidate.parameters ?? {};
+    if (Number.isFinite(params.windowMs) && params.windowMs > 0) {
+      windowMs = params.windowMs;
+      if (Number.isFinite(params.limit) && params.limit > 0) {
+        limitCount = params.limit;
+      }
+    } else if (Number.isFinite(params.refillRatePerSecond) && params.refillRatePerSecond > 0) {
+      refillRatePerSec = params.refillRatePerSecond;
+      if (Number.isFinite(params.capacity) && params.capacity > 0) {
+        limitCount = params.capacity;
+      }
       windowMs = 1000 / refillRatePerSec;
-    } else if (leadingCandidate.parameters?.leakRatePerSecond) {
-      refillRatePerSec = leadingCandidate.parameters.leakRatePerSecond;
-      limitCount = leadingCandidate.parameters.maxQueueSize ?? 10;
+    } else if (Number.isFinite(params.leakRatePerSecond) && params.leakRatePerSecond > 0) {
+      refillRatePerSec = params.leakRatePerSecond;
+      if (Number.isFinite(params.maxQueueSize) && params.maxQueueSize > 0) {
+        limitCount = params.maxQueueSize;
+      }
       windowMs = 1000 / refillRatePerSec;
     }
-  } else if (reportedLimits.limit) {
-    limitCount = reportedLimits.limit;
-    if (reportedLimits.resetSeconds) {
-      windowMs = Math.max(1000, reportedLimits.resetSeconds * 1000);
+  } else if (reportedLimit) {
+    limitCount = reportedLimit;
+    if (reportedResetSeconds) {
+      windowMs = Math.max(1000, reportedResetSeconds * 1000);
     }
   }
 
   // Pacing calculations
   const safetyMargin = modelName === 'sliding-counter' ? 0.8 : 0.85; // 15-20% headroom
-  const safeEffectiveLimit = Math.max(1, Math.floor(limitCount * safetyMargin));
-  const suggestedIntervalMs = Math.max(10, Math.ceil(windowMs / safeEffectiveLimit));
-  const cooldownMs = reportedLimits.retryAfterSeconds
-    ? reportedLimits.retryAfterSeconds * 1000
-    : reportedLimits.resetSeconds
-      ? Math.max(1000, reportedLimits.resetSeconds * 1000)
-      : Math.max(2000, windowMs);
+  const candidateBudgets = candidates.map(({ model, parameters = {} }) => {
+    const capacity = model === 'token-bucket' ? parameters?.capacity
+      : model === 'leaky-bucket' ? parameters?.maxQueueSize : parameters?.limit;
+    if (!Number.isFinite(capacity) || capacity <= 0) return null;
+    return Math.max(1, Math.floor(capacity * (model === 'sliding-counter' ? 0.8 : 0.85)));
+  }).filter((budget) => budget !== null);
+  const fallbackLimit = (Number.isFinite(limitCount) && limitCount > 0) ? limitCount : 60;
+  const safeEffectiveLimit = candidateBudgets.length
+    ? Math.min(...candidateBudgets)
+    : Math.max(1, Math.floor(fallbackLimit * safetyMargin));
+  const candidateIntervals = candidates.map(({ model, parameters = {} }) => {
+    if (model === 'token-bucket' || model === 'leaky-bucket') {
+      const rate = model === 'token-bucket' ? parameters?.refillRatePerSecond : parameters?.leakRatePerSecond;
+      return Number.isFinite(rate) && rate > 0 ? 1000 / (rate * 0.85) : null;
+    }
+    const margin = model === 'sliding-counter' ? 0.8 : 0.85;
+    if (!Number.isFinite(parameters?.windowMs) || parameters?.windowMs <= 0
+      || !Number.isSafeInteger(parameters?.limit) || parameters?.limit <= 0) return null;
+    return parameters?.windowMs / Math.max(1, Math.floor(parameters?.limit * margin));
+  }).filter((interval) => interval !== null);
+  const safeWindowMs = (Number.isFinite(windowMs) && windowMs > 0) ? windowMs : 60000;
+  const fallbackInterval = safeWindowMs / safeEffectiveLimit;
+  const effectiveInterval = candidateIntervals.length > 0
+    ? Math.max(...candidateIntervals)
+    : fallbackInterval;
+  const suggestedIntervalMs = Math.max(10, Math.ceil(effectiveInterval));
+  if (!Number.isSafeInteger(suggestedIntervalMs) || suggestedIntervalMs > MAX_POLICY_DELAY_MS) {
+    throw new RangeError('Inferred pacing interval exceeds safe timer arithmetic');
+  }
+  const cooldownMs = reportedRetryAfterSeconds
+    ? reportedRetryAfterSeconds * 1000
+    : reportedResetSeconds
+      ? Math.max(1000, reportedResetSeconds * 1000)
+      : Math.max(2000, safeWindowMs);
+  if (!Number.isFinite(cooldownMs) || cooldownMs > MAX_POLICY_DELAY_MS) {
+    throw new RangeError('Inferred cooldown exceeds safe timer arithmetic');
+  }
 
   // Maximum in-flight concurrency
   let maxInFlight = 1;
-  if (modelName === 'token-bucket') {
-    maxInFlight = Math.max(1, Math.floor((leadingCandidate?.parameters?.capacity ?? 5) * 0.5));
+  if (isAmbiguous) {
+    maxInFlight = 1;
+  } else if (modelName === 'token-bucket') {
+    const rawCapacity = leadingCandidate?.parameters?.capacity;
+    const capacity = Number.isFinite(rawCapacity) && rawCapacity > 0 ? rawCapacity : 5;
+    maxInFlight = Math.min(MAX_RECOMMENDED_CONCURRENCY, Math.max(1, Math.floor(capacity * 0.5)));
   } else if (modelName === 'fixed-window') {
     maxInFlight = Math.min(5, Math.max(1, Math.floor(safeEffectiveLimit * 0.2)));
   }
@@ -70,9 +120,15 @@ export function generateClientPolicy({
   const recommendations = {
     safeRequestBudget: {
       value: safeEffectiveLimit,
-      unit: `requests per ${Math.round(windowMs / 1000)}s window`,
-      tag: leadingCandidate ? RECOMMENDATION_TAGS.EVIDENCE_SUPPORTED : RECOMMENDATION_TAGS.CONSERVATIVE_DEFAULT,
-      explanation: `Allocates ${Math.round(safetyMargin * 100)}% of the detected or reported capacity (${limitCount}) to leave safety headroom against clock drift or concurrent clients.`,
+      unit: isAmbiguous ? 'requests before replenishment or reset (candidate-dependent)'
+        : modelName === 'token-bucket' || modelName === 'leaky-bucket'
+        ? 'requests of burst capacity'
+        : `requests per ${Math.round(safeWindowMs / 1000)}s window`,
+      tag: !leadingCandidate ? RECOMMENDATION_TAGS.CONSERVATIVE_DEFAULT
+        : isAmbiguous ? RECOMMENDATION_TAGS.HYPOTHESIS_DEPENDENT : RECOMMENDATION_TAGS.EVIDENCE_SUPPORTED,
+      explanation: isAmbiguous
+        ? 'Uses the smallest conservative capacity among tied candidates; their reset and refill behavior may differ.'
+        : `Allocates ${Math.round(safetyMargin * 100)}% of the detected or reported capacity (${fallbackLimit}) to leave safety headroom against clock drift or concurrent clients.`,
     },
     suggestedIntervalMs: {
       value: suggestedIntervalMs,
@@ -83,8 +139,8 @@ export function generateClientPolicy({
     cooldownMs: {
       value: cooldownMs,
       unit: 'milliseconds pause after HTTP 429',
-      tag: reportedLimits.retryAfterSeconds || reportedLimits.resetSeconds ? RECOMMENDATION_TAGS.EVIDENCE_SUPPORTED : RECOMMENDATION_TAGS.CONSERVATIVE_DEFAULT,
-      explanation: 'Exponential backoff with full jitter starting at cooldown duration upon receiving HTTP 429.',
+      tag: reportedRetryAfterSeconds || reportedResetSeconds ? RECOMMENDATION_TAGS.EVIDENCE_SUPPORTED : RECOMMENDATION_TAGS.CONSERVATIVE_DEFAULT,
+      explanation: 'Pause at least this long after HTTP 429, adding jitter before retries.',
     },
     maxInFlightRequests: {
       value: maxInFlight,
@@ -93,16 +149,16 @@ export function generateClientPolicy({
       explanation: 'Caps client-side in-flight concurrency to avoid triggering instantaneous queue or burst limits.',
     },
     backpressureQueueSize: {
-      value: Math.max(10, safeEffectiveLimit * 2),
+      value: Math.min(MAX_RECOMMENDED_QUEUE_SIZE, Math.max(10, safeEffectiveLimit * 2)),
       unit: 'maximum queued requests before client rejection',
       tag: RECOMMENDATION_TAGS.CONSERVATIVE_DEFAULT,
       explanation: 'Prevents unbounded memory growth in the client application during rate-limit exhaustion.',
     },
     retryPolicy: {
-      algorithm: 'Exponential backoff with full jitter',
+      algorithm: 'Exponential backoff with jitter',
       maxRetries: 3,
       baseDelayMs: Math.min(1000, cooldownMs),
-      maxDelayMs: Math.max(30000, cooldownMs * 2),
+      maxDelayMs: Math.min(Number.MAX_SAFE_INTEGER, Math.max(30000, cooldownMs * 2)),
       tag: RECOMMENDATION_TAGS.CONSERVATIVE_DEFAULT,
       explanation: 'Decorrelates retries among distributed clients when services throttle.',
     },
@@ -118,6 +174,7 @@ export function generateClientPolicy({
     generatedAt: new Date().toISOString(),
     apiName: profile.name ?? 'Unknown API',
     leadingModel: modelName,
+    tiedModels: isAmbiguous ? [...new Set(candidates.map((c) => c.model))].sort() : [modelName],
     isAmbiguous,
     parameters: leadingCandidate?.parameters ?? null,
     recommendations,
@@ -142,6 +199,28 @@ export function generateClientPolicy({
   };
 }
 
+// Recreate derived fields from the persisted recommendation and export data.
+// This keeps existing rows readable without a schema migration.
+export function restoreClientPolicy(saved) {
+  const exportJson = saved.exportJson ?? {};
+  const recommendations = saved.recommendations ?? exportJson.recommendations;
+  if (!recommendations) throw new TypeError('Saved policy is missing recommendations');
+  const leadingModel = exportJson.leadingModel ?? 'generic';
+  return {
+    ...saved,
+    recommendations,
+    exportJson,
+    leadingModel,
+    isAmbiguous: Boolean(exportJson.isAmbiguous),
+    modelGuidance: exportJson.modelGuidance ?? [],
+    clientCodeSnippet: generateClientCodeSnippet(recommendations, leadingModel),
+    safeEffectiveLimit: recommendations.safeRequestBudget?.value,
+    suggestedIntervalMs: recommendations.suggestedIntervalMs?.value,
+    cooldownMs: recommendations.cooldownMs?.value,
+    maxInFlight: recommendations.maxInFlightRequests?.value,
+  };
+}
+
 function getModelSpecificGuidance(modelName, parameters, isAmbiguous) {
   const guidance = [];
 
@@ -149,7 +228,7 @@ function getModelSpecificGuidance(modelName, parameters, isAmbiguous) {
     guidance.push({
       type: 'ambiguity_warning',
       title: 'Ambiguous Candidate Models',
-      text: 'Multiple rate-limiting algorithms fit the observed data. Follow the shared conservative defaults until further separating experiments are conducted.',
+      text: 'Multiple model configurations fit the observed data. Pacing considers the tied candidates; model-specific guidance remains hypothetical.',
     });
   }
 
@@ -175,20 +254,25 @@ function getModelSpecificGuidance(modelName, parameters, isAmbiguous) {
         text: 'Sliding counters approximate rolling usage using previous window counts. Because of approximation skew, always maintain a 15-20% safety margin below the stated limit.',
       });
       break;
-    case 'token-bucket':
+    case 'token-bucket': {
+      const tbCapacity = Number.isFinite(parameters?.capacity) && parameters.capacity > 0 ? parameters.capacity : 'capacity';
+      const tbRefill = Number.isFinite(parameters?.refillRatePerSecond) && parameters.refillRatePerSecond > 0 ? parameters.refillRatePerSecond : 1;
       guidance.push({
         type: 'algorithm_mechanics',
         title: 'Token Bucket Burst vs Refill',
-        text: `Supports bursts up to ${parameters?.capacity ?? 'capacity'} tokens, but continuous traffic must stay under ${parameters?.refillRatePerSecond ?? 1} requests/sec. Pace steady requests to match the refill rate.`,
+        text: `Supports bursts up to ${tbCapacity} tokens, but continuous traffic must stay under ${tbRefill} requests/sec. Pace steady requests to match the refill rate.`,
       });
       break;
-    case 'leaky-bucket':
+    }
+    case 'leaky-bucket': {
+      const lbLeak = Number.isFinite(parameters?.leakRatePerSecond) && parameters.leakRatePerSecond > 0 ? parameters.leakRatePerSecond : 1;
       guidance.push({
         type: 'algorithm_mechanics',
         title: 'Leaky Bucket Queue Discipline',
-        text: `Requests are processed at a steady service rate (${parameters?.leakRatePerSecond ?? 1} req/sec). Bursts fill the FIFO queue; if incoming traffic exceeds leak rate, overflow occurs immediately. Implement client-side queue backpressure.`,
+        text: `Requests are processed at a steady service rate (${lbLeak} req/sec). Bursts fill the FIFO queue; if incoming traffic exceeds leak rate, overflow occurs immediately. Implement client-side queue backpressure.`,
       });
       break;
+    }
     default:
       guidance.push({
         type: 'algorithm_mechanics',
@@ -230,69 +314,95 @@ ${exportJson.modelGuidance.map((g) => `### ${g.title}\n${g.text}`).join('\n\n')}
 `;
 }
 
-function generateClientCodeSnippet(recommendations, modelName) {
+function generateClientCodeSnippet(recommendations, _modelName) {
   const interval = recommendations.suggestedIntervalMs.value;
-  const maxInFlight = recommendations.maxInFlightRequests.value;
   const cooldown = recommendations.cooldownMs.value;
+  const queueLimit = recommendations.backpressureQueueSize.value;
 
-  return `// LimitScope Algorithm-Aware Client Policy Helper
-// Model: ${modelName} | Generated safely from verified parameters
-
+  return `// LimitScope pacing example. Verify the policy against your provider's rules.
+// Requests are serialized; automatic retries are limited to GET and HEAD.
+// Retry-After longer than one day halts this instance; review the provider limit before creating a new client.
 export class RateLimitedApiClient {
   constructor({ baseUrl, fetchFn = fetch }) {
     this.baseUrl = baseUrl;
     this.fetchFn = fetchFn;
     this.intervalMs = ${interval};
-    this.maxInFlight = ${maxInFlight};
     this.cooldownMs = ${cooldown};
-    this.activeRequests = 0;
-    this.lastRequestTimestamp = 0;
+    this.queueLimit = ${queueLimit};
     this.queue = [];
+    this.active = false;
+    this.halted = false;
+    this.timer = null;
+    this.nextStart = 0;
   }
 
-  async request(path, options = {}) {
+  request(path, options = {}) {
+    if (this.halted) return Promise.reject(new Error('Rate-limited client is halted after an excessive Retry-After'));
+    if (this.queue.length + Number(this.active) >= this.queueLimit) {
+      return Promise.reject(new Error('Request queue is full'));
+    }
     return new Promise((resolve, reject) => {
       this.queue.push({ path, options, resolve, reject, retries: 0 });
-      this._processQueue();
+      this._pump();
     });
   }
 
-  async _processQueue() {
-    if (this.queue.length === 0 || this.activeRequests >= this.maxInFlight) return;
+  destroy() {
+    this.halted = true;
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    for (const pending of this.queue.splice(0)) {
+      pending.reject(new Error('Client destroyed'));
+    }
+  }
 
-    const now = Date.now();
-    const elapsed = now - this.lastRequestTimestamp;
-    if (elapsed < this.intervalMs) {
-      setTimeout(() => this._processQueue(), this.intervalMs - elapsed);
+  _retryAfterMs(value) {
+    if (!value) return 0;
+    const seconds = Number(value);
+    if (Number.isFinite(seconds) && seconds >= 0) {
+      const delay = seconds * 1000;
+      return Number.isFinite(delay) && delay <= 86400000 ? delay : null;
+    }
+    const date = Date.parse(value);
+    if (!Number.isFinite(date)) return 0;
+    const delay = Math.max(0, date - Date.now());
+    return delay <= 86400000 ? delay : null;
+  }
+
+  _pump() {
+    if (this.halted || this.active || this.timer || this.queue.length === 0) return;
+    const delay = Math.max(0, this.nextStart - Date.now());
+    if (delay > 0) {
+      this.timer = setTimeout(() => { this.timer = null; this._pump(); }, Math.min(delay, 2147483647));
       return;
     }
-
     const item = this.queue.shift();
-    this.activeRequests += 1;
-    this.lastRequestTimestamp = Date.now();
-
-    try {
-      const response = await this.fetchFn(this.baseUrl + item.path, item.options);
-      if (response.status === 429) {
-        const retryAfter = response.headers.get('retry-after');
-        const pauseMs = retryAfter ? Number(retryAfter) * 1000 : this.cooldownMs;
-        // Re-queue with exponential backoff
-        if (item.retries < 3) {
-          item.retries += 1;
-          setTimeout(() => {
+    this.active = true;
+    this.nextStart = Date.now() + this.intervalMs;
+    Promise.resolve().then(() => this.fetchFn(this.baseUrl + item.path, item.options))
+      .then((response) => {
+        if (response.status === 429) {
+          const retryAfter = this._retryAfterMs(response.headers.get('retry-after'));
+          if (retryAfter === null) {
+            this.halted = true;
+            item.resolve(response);
+            for (const pending of this.queue.splice(0)) pending.reject(new Error('Retry-After exceeds one day; client halted'));
+            return;
+          }
+          const jitter = Math.random() * this.cooldownMs * (2 ** item.retries);
+          this.nextStart = Math.max(this.nextStart, Date.now() + Math.max(this.cooldownMs, retryAfter) + jitter);
+          const method = (item.options.method ?? 'GET').toUpperCase();
+          if (!this.halted && (method === 'GET' || method === 'HEAD') && item.retries < 3) {
+            item.retries += 1;
             this.queue.unshift(item);
-            this._processQueue();
-          }, pauseMs);
-          return;
+            return;
+          }
         }
-      }
-      item.resolve(response);
-    } catch (err) {
-      item.reject(err);
-    } finally {
-      this.activeRequests -= 1;
-      this._processQueue();
-    }
+        item.resolve(response);
+      }, item.reject)
+      .finally(() => { this.active = false; this._pump(); });
   }
 }
 `;

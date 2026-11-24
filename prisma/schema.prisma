@@ -24,6 +24,10 @@ model User {
   inspectionSnapshots InspectionSnapshot[]
   clientPolicies      ClientPolicy[]
   auditEvents         AuditEvent[]
+  simulationRuns      SimulationRun[]
+  inferenceRuns       InferenceRun[]
+  experimentResults   ExperimentResult[]
+  benchmarkSummaries  BenchmarkSummary[]
 
   @@map("users")
 }
@@ -50,6 +54,7 @@ model Session {
   ipAddress        String?   @map("ip_address")
   userAgent        String?   @map("user_agent")
   createdAt        DateTime  @default(now()) @map("created_at")
+  lastActivityAt   DateTime  @default(now()) @map("last_activity_at")
 
   user             User      @relation(fields: [userId], references: [id], onDelete: Cascade)
 
@@ -141,10 +146,12 @@ model RequestBudget {
   windowType   String   @map("window_type")
   windowStart  DateTime @map("window_start")
   requestCount Int      @default(0) @map("request_count")
+  ownerToken   String?  @map("owner_token") @db.Uuid
   updatedAt    DateTime @updatedAt @map("updated_at")
 
   @@unique([scopeType, scopeKey, windowType, windowStart])
   @@index([scopeType, scopeKey, windowStart])
+  @@index([scopeType, windowStart])
   @@map("request_budgets")
 }
 
@@ -185,7 +192,10 @@ model SimulationRun {
   model      String
   parameters Json
   trace      Json
+  userId     String?  @map("user_id") @db.Uuid
+  user       User?    @relation(fields: [userId], references: [id], onDelete: Cascade)
 
+  @@index([userId, createdAt(sort: Desc)])
   @@index([createdAt(sort: Desc)])
   @@index([model, createdAt(sort: Desc)])
   @@map("simulation_runs")
@@ -198,7 +208,10 @@ model InferenceRun {
   candidateCount  Int      @map("candidate_count")
   evaluationCount Int      @map("evaluation_count")
   result          Json
+  userId          String?  @map("user_id") @db.Uuid
+  user            User?    @relation(fields: [userId], references: [id], onDelete: Cascade)
 
+  @@index([userId, createdAt(sort: Desc)])
   @@index([createdAt(sort: Desc)])
   @@map("inference_runs")
 }
@@ -210,7 +223,10 @@ model ExperimentResult {
   candidateCount  Int      @map("candidate_count")
   evaluationCount Int      @map("evaluation_count")
   result          Json
+  userId          String?  @map("user_id") @db.Uuid
+  user            User?    @relation(fields: [userId], references: [id], onDelete: Cascade)
 
+  @@index([userId, createdAt(sort: Desc)])
   @@index([createdAt(sort: Desc)])
   @@map("experiment_results")
 }
@@ -221,7 +237,10 @@ model BenchmarkSummary {
   seed       BigInt
   trialCount Int      @map("trial_count")
   summary    Json
+  userId     String?  @map("user_id") @db.Uuid
+  user       User?    @relation(fields: [userId], references: [id], onDelete: Cascade)
 
+  @@index([userId, createdAt(sort: Desc)])
   @@index([createdAt(sort: Desc), id(sort: Desc)])
   @@map("benchmark_summaries")
 }

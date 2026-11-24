@@ -58,6 +58,7 @@ function fixtureRepository() {
     },
     async createSession(record) {
       sessions.set(record.sessionTokenHash, record);
+      if (record.previousSessionTokenHash) sessions.delete(record.previousSessionTokenHash);
       return record;
     },
     async findSessionByHash(hash) {

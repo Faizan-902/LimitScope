@@ -13,6 +13,7 @@ import { ApiError } from '../src/server/errors.js';
 import { getPrismaClient, disconnectPrisma } from '../src/db/prisma.js';
 import { createRepositories } from '../src/db/repositories.js';
 import { requireTestDatabase } from './support/test-database.js';
+import { createSharedRateLimitStore } from '../src/server/auth/rate-limit-store.js';
 
 test('Budget Windows: Exact hourly and daily boundary calculations', () => {
   // 1. Hourly boundaries
@@ -40,6 +41,23 @@ test('Budget Windows: Exact hourly and daily boundary calculations', () => {
   assert.equal(dayNext.toISOString(), '2026-10-22T00:00:00.000Z');
   assert.equal(dayA.getTime(), dayB.getTime());
   assert.notEqual(dayA.getTime(), dayNext.getTime());
+});
+
+test('shared API rate limit counters persist across PostgreSQL-backed instances', async (t) => {
+  if (!requireTestDatabase(t)) return;
+  const prisma = getPrismaClient();
+  const repository = createRepositories(prisma);
+  const key = `api:general:${randomUUID()}`;
+  const first = createSharedRateLimitStore({ repository, scopeType: 'api_rate_limit' });
+  const second = createSharedRateLimitStore({ repository, scopeType: 'api_rate_limit' });
+  try {
+    assert.equal((await first.consume(key, { limit: 1, windowMs: 60_000 })).allowed, true);
+    const denied = await second.consume(key, { limit: 1, windowMs: 60_000 });
+    assert.equal(denied.allowed, false);
+    assert.equal(denied.remaining, 0);
+  } finally {
+    await prisma.requestBudget.deleteMany({ where: { scopeType: 'api_rate_limit', scopeKey: key } });
+  }
 });
 
 test('Concurrency Guard: Global concurrency 1, observation runs 1, and queue overflow rejection', async () => {
@@ -88,21 +106,21 @@ test('Concurrency Guard: Global concurrency 1, observation runs 1, and queue ove
   assert.equal(getOutboundConcurrencyState().queuedJobs, 2);
 
   // 5. Release slot 1 -> slot 2 acquires
-  releaseSlot1();
+  await releaseSlot1();
   const releaseSlot2 = await promiseSlot2;
   assert.equal(slot2Acquired, true);
   assert.equal(getOutboundConcurrencyState().activeOutboundJobs, 1);
   assert.equal(getOutboundConcurrencyState().queuedJobs, 1);
 
   // 6. Release slot 2 -> slot 3 acquires
-  releaseSlot2();
+  await releaseSlot2();
   const releaseSlot3 = await promiseSlot3;
   assert.equal(slot3Acquired, true);
   assert.equal(getOutboundConcurrencyState().activeOutboundJobs, 1);
   assert.equal(getOutboundConcurrencyState().queuedJobs, 0);
 
   // 7. Release slot 3 -> idle
-  releaseSlot3();
+  await releaseSlot3();
   assert.equal(getOutboundConcurrencyState().activeOutboundJobs, 0);
   assert.equal(getOutboundConcurrencyState().queuedJobs, 0);
 });
@@ -117,7 +135,74 @@ test('Concurrency Guard: Queue wait timeout rejects after threshold', async () =
     (err) => err instanceof ApiError && err.status === 429 && err.code === 'QUEUE_TIMEOUT',
   );
 
-  releaseSlot1();
+  await releaseSlot1();
+  assert.equal(getOutboundConcurrencyState().activeOutboundJobs, 0);
+});
+
+test('local outbound slot remains exclusive while a durable lease is pending', async () => {
+  resetOutboundConcurrencyState();
+  let releaseLease;
+  let leaseStarted;
+  const pendingLease = new Promise((resolve) => { releaseLease = resolve; });
+  const atLease = new Promise((resolve) => { leaseStarted = resolve; });
+  let acquisitionCalls = 0;
+  const repository = {
+    async acquireConcurrencyLease() {
+      acquisitionCalls += 1;
+      leaseStarted();
+      await pendingLease;
+      return { allowed: true, ownerToken: `owner-${acquisitionCalls}` };
+    },
+    async releaseConcurrencyLease() {},
+    async renewConcurrencyLease() { return true; },
+  };
+  const first = acquireOutboundSlot({ repository, ttlMs: 30000 });
+  await atLease;
+  const second = acquireOutboundSlot({ repository, ttlMs: 30000, timeoutMs: 1000 });
+  try {
+    assert.equal(getOutboundConcurrencyState().activeOutboundJobs, 1);
+    assert.equal(getOutboundConcurrencyState().queuedJobs, 1);
+    assert.equal(acquisitionCalls, 1);
+    releaseLease();
+    const releaseFirst = await first;
+    await releaseFirst();
+    const releaseSecond = await second;
+    assert.equal(getOutboundConcurrencyState().activeOutboundJobs, 1);
+    await releaseSecond();
+    assert.equal(getOutboundConcurrencyState().activeOutboundJobs, 0);
+  } finally {
+    releaseLease();
+    await Promise.allSettled([first, second]);
+    resetOutboundConcurrencyState();
+  }
+});
+
+test('distributed slot renews long work and releases global lease when second acquisition fails', async () => {
+  resetOutboundConcurrencyState();
+  const held = new Map();
+  let renewals = 0;
+  const repository = {
+    async acquireConcurrencyLease({ leaseKey }) {
+      if (leaseKey === 'observation_run') throw new Error('database unavailable');
+      held.set(leaseKey, 'owner');
+      return { allowed: true, ownerToken: 'owner' };
+    },
+    async renewConcurrencyLease({ leaseKey, ownerToken }) {
+      renewals += 1;
+      return held.get(leaseKey) === ownerToken;
+    },
+    async releaseConcurrencyLease({ leaseKey, ownerToken }) {
+      if (held.get(leaseKey) === ownerToken) held.delete(leaseKey);
+    },
+  };
+  await assert.rejects(acquireOutboundSlot({ isObservationRun: true, repository, ttlMs: 60 }), /database unavailable/);
+  assert.equal(held.size, 0);
+  const release = await acquireOutboundSlot({ repository, ttlMs: 60 });
+  await new Promise((resolve) => setTimeout(resolve, 75));
+  assert.ok(renewals >= 1);
+  await release.assertValid();
+  await release();
+  assert.equal(held.size, 0);
   assert.equal(getOutboundConcurrencyState().activeOutboundJobs, 0);
 });
 
@@ -234,6 +319,33 @@ test('Budget Accounting: In-memory simulation of batch atomicity, rollover, and 
     }),
     /PostgreSQL connection dropped/,
   );
+});
+
+test('outbound quota refuses repositories without atomic batch reservations', async () => {
+  let partialWrites = 0;
+  const repository = {
+    async checkAndReserveBudget() {
+      partialWrites += 1;
+      return { allowed: true };
+    },
+  };
+  await assert.rejects(
+    reserveOutboundBudget(repository, { profileId: 'profile-1', host: 'example.test', count: 1 }),
+    { code: 'BUDGET_STORE_UNAVAILABLE', status: 503 },
+  );
+  assert.equal(partialWrites, 0);
+});
+
+test('outbound quota rejects invalid reservation counts before storage access', async () => {
+  let called = false;
+  const repository = { async checkAndReserveBudgetBatch() { called = true; return { allowed: true }; } };
+  for (const count of [0, -1, 1.5, NaN, Infinity, 26, '1']) {
+    await assert.rejects(
+      reserveOutboundBudget(repository, { profileId: 'profile-1', host: 'example.test', count }),
+      { code: 'INVALID_BUDGET_COUNT', status: 422 },
+    );
+  }
+  assert.equal(called, false);
 });
 
 test('Budget Accounting: Database persistence and restart survivability', async (t) => {

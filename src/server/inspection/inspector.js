@@ -3,6 +3,11 @@ import { secureFetch, validateTargetUrl } from './network-guard.js';
 import { reserveOutboundBudget, acquireOutboundSlot, OUTBOUND_BUDGETS } from './budget-guard.js';
 import { ApiError } from '../errors.js';
 
+// The Vercel entrypoint has a 300-second limit. Leave room for setup and persistence.
+const HOSTED_FUNCTION_MS = 300_000;
+const HOSTED_RESERVE_MS = 60_000;
+const FETCH_TIMEOUT_MS = 5_000;
+
 function checkOutboundInspectionEnabled() {
   const isHosted = process.env.LIMITSCOPE_ACCESS_MODE === 'hosted';
   if (isHosted && process.env.ENABLE_HOSTED_ACTIVE_INSPECTION !== 'true') {
@@ -25,6 +30,36 @@ const ALLOWED_HEADERS = new Set([
   'x-ratelimit-remaining',
   'x-ratelimit-reset',
 ]);
+const MAX_SAFE_DELAY_SECONDS = Math.floor(Number.MAX_SAFE_INTEGER / 1000);
+
+function unsignedInteger(value, { positive = false, max = Number.MAX_SAFE_INTEGER } = {}) {
+  if (!/^\d+$/.test(value.trim())) return null;
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) && parsed <= max && (!positive || parsed > 0) ? parsed : null;
+}
+
+function retryAfterSeconds(value) {
+  const numeric = unsignedInteger(value, { max: MAX_SAFE_DELAY_SECONDS });
+  if (numeric !== null) return numeric;
+  if (!/^[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(value)) return null;
+  const date = Date.parse(value);
+  if (!Number.isFinite(date)) return null;
+  const delay = Math.max(0, Math.ceil((date - Date.now()) / 1000));
+  return delay <= MAX_SAFE_DELAY_SECONDS ? delay : null;
+}
+
+function resetDelaySeconds(value, legacyTimestamp) {
+  const parsed = unsignedInteger(value);
+  if (parsed === null) return null;
+  let delay = parsed;
+  // X-RateLimit-Reset has no uniform format; recognize plausible Unix seconds or milliseconds.
+  if (legacyTimestamp && parsed >= 1_000_000_000_000 && parsed <= 4_000_000_000_000) {
+    delay = Math.max(0, Math.ceil((parsed - Date.now()) / 1000));
+  } else if (legacyTimestamp && parsed >= 1_000_000_000 && parsed <= 4_000_000_000) {
+    delay = Math.max(0, Math.ceil(parsed - Date.now() / 1000));
+  }
+  return delay <= MAX_SAFE_DELAY_SECONDS ? delay : null;
+}
 
 export function extractRateLimitHeaders(rawHeaders) {
   const extracted = {};
@@ -43,22 +78,17 @@ export function extractRateLimitHeaders(rawHeaders) {
       extracted[lowerKey] = stringVal;
 
       if (lowerKey === 'ratelimit-limit' || lowerKey === 'x-ratelimit-limit') {
-        const num = Number(stringVal);
-        if (Number.isFinite(num)) normalized.limit = num;
+        const num = unsignedInteger(stringVal, { positive: true });
+        if (num !== null) normalized.limit = num;
       } else if (lowerKey === 'ratelimit-remaining' || lowerKey === 'x-ratelimit-remaining') {
-        const num = Number(stringVal);
-        if (Number.isFinite(num)) normalized.remaining = num;
+        const num = unsignedInteger(stringVal);
+        if (num !== null) normalized.remaining = num;
       } else if (lowerKey === 'ratelimit-reset' || lowerKey === 'x-ratelimit-reset') {
-        const num = Number(stringVal);
-        if (Number.isFinite(num)) {
-          // If reset is a large timestamp (epoch seconds/ms), convert to delta or record
-          normalized.resetSeconds = num > 1_000_000 ? Math.max(0, Math.ceil(num > 10_000_000_000 ? (num - Date.now()) / 1000 : num - (Date.now() / 1000))) : num;
-        }
+        const delay = resetDelaySeconds(stringVal, lowerKey === 'x-ratelimit-reset');
+        if (delay !== null) normalized.resetSeconds = delay;
       } else if (lowerKey === 'retry-after') {
-        const num = Number(stringVal);
-        if (Number.isFinite(num)) {
-          normalized.retryAfterSeconds = num;
-        }
+        const delay = retryAfterSeconds(stringVal);
+        if (delay !== null) normalized.retryAfterSeconds = delay;
       } else if (lowerKey === 'ratelimit-policy') {
         normalized.policy = stringVal;
       }
@@ -71,19 +101,19 @@ export function extractRateLimitHeaders(rawHeaders) {
 export async function performOneShotInspection(repository, { profileId, userId, targetUrl, authAck }) {
   checkOutboundInspectionEnabled();
 
-  if (!authAck) {
+  if (authAck !== true) {
     throw new ApiError(400, 'AUTHORIZATION_ACK_REQUIRED', 'Operator authorization acknowledgement is required before inspecting an API');
   }
 
   const { hostname } = validateTargetUrl(targetUrl);
-  // 1. Reserve 1 request budget
-  await reserveOutboundBudget(repository, { profileId, host: hostname, count: 1 });
-
-  // 2. Acquire outbound concurrency slot (max 1 globally)
+  // Acquire the slot before charging quota so rejected/queued-out jobs do not
+  // consume a budget for requests that never start.
   const releaseSlot = await acquireOutboundSlot({ isObservationRun: false, repository });
 
   try {
-    // 3. Perform secured request
+    await reserveOutboundBudget(repository, { profileId, host: hostname, count: 1 });
+    // Perform secured request
+    await releaseSlot.assertValid?.();
     const response = await secureFetch(targetUrl, { method: 'GET', timeoutMs: 5000 });
     const { rateLimitHeaders, extractedLimits } = extractRateLimitHeaders(response.headers);
 
@@ -125,44 +155,75 @@ export async function performControlledObservationRun(repository, {
   authAck,
   requestCount = 5,
   interArrivalMs = 2000,
-}) {
+}, { fetchTarget = secureFetch, reserveBudget = reserveOutboundBudget, acquireSlot = acquireOutboundSlot, wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), now = Date.now } = {}) {
+  const invocationStart = now();
   checkOutboundInspectionEnabled();
 
-  if (!authAck) {
+  if (authAck !== true) {
     throw new ApiError(400, 'AUTHORIZATION_ACK_REQUIRED', 'Operator authorization acknowledgement is required before observation run');
   }
 
-  const count = Math.min(Math.max(2, Number(requestCount)), OUTBOUND_BUDGETS.maxObservationRun);
-  const interval = Math.max(2000, Number(interArrivalMs)); // minimum 2 seconds inter-request interval
+  if (!Number.isSafeInteger(requestCount) || requestCount < 2 || requestCount > OUTBOUND_BUDGETS.maxObservationRun) {
+    throw new ApiError(422, 'INVALID_OBSERVATION_COUNT', `requestCount must be an integer from 2 through ${OUTBOUND_BUDGETS.maxObservationRun}`);
+  }
+  if (!Number.isSafeInteger(interArrivalMs) || interArrivalMs < 2000 || interArrivalMs > 60_000) {
+    throw new ApiError(422, 'INVALID_OBSERVATION_INTERVAL', 'interArrivalMs must be an integer from 2000 through 60000');
+  }
+  const count = requestCount;
+  const interval = interArrivalMs;
+
+  if (process.env.VERCEL === '1' && count * FETCH_TIMEOUT_MS + (count - 1) * interval > HOSTED_FUNCTION_MS - HOSTED_RESERVE_MS) {
+    throw new ApiError(422, 'OBSERVATION_SCHEDULE_TOO_LONG',
+      'Observation schedule exceeds the hosted execution budget; reduce requestCount or interArrivalMs');
+  }
 
   const { hostname } = validateTargetUrl(targetUrl);
-  // Reserve budget for the requested count
-  await reserveOutboundBudget(repository, { profileId, host: hostname, count });
-
-  // Acquire concurrency slot (max 1 active globally)
-  const releaseSlot = await acquireOutboundSlot({ isObservationRun: true, repository });
+  // Acquire the slot before charging quota so denied jobs leave counters alone.
+  const releaseSlot = await acquireSlot({ isObservationRun: true, repository });
 
   const observations = [];
   const records = [];
   let stopReason = null;
-  const startVirtualTime = Date.now();
 
   try {
+    await reserveBudget(repository, { profileId, host: hostname, count });
+    let startVirtualTime = null;
     for (let index = 0; index < count; index += 1) {
+      if (process.env.VERCEL === '1' && now() + (index > 0 ? interval : 0) + FETCH_TIMEOUT_MS > invocationStart + HOSTED_FUNCTION_MS - HOSTED_RESERVE_MS) {
+        stopReason = 'Hosted execution deadline approaching; observation run stopped';
+        break;
+      }
       if (index > 0) {
-        await new Promise((r) => setTimeout(r, interval));
+        await wait(interval);
       }
 
-      const reqStart = Date.now();
+      if (process.env.VERCEL === '1' && now() + FETCH_TIMEOUT_MS > invocationStart + HOSTED_FUNCTION_MS - HOSTED_RESERVE_MS) {
+        stopReason = 'Hosted execution deadline approaching; observation run stopped';
+        break;
+      }
+
+      try {
+        await releaseSlot.assertValid?.();
+      } catch (error) {
+        if (observations.length === 0) throw error;
+        stopReason = 'Inspection lease lost; observation run stopped';
+        break;
+      }
+      const reqStart = now();
+      if (startVirtualTime === null) startVirtualTime = reqStart;
       let res;
       try {
-        res = await secureFetch(targetUrl, { method: 'GET', timeoutMs: 5000 });
+        res = await fetchTarget(targetUrl, { method: 'GET', timeoutMs: FETCH_TIMEOUT_MS });
       } catch (err) {
         stopReason = `Error: ${err.message}`;
         break;
       }
 
       const { rateLimitHeaders, extractedLimits } = extractRateLimitHeaders(res.headers);
+      if (!((res.statusCode >= 200 && res.statusCode < 300) || res.statusCode === 429)) {
+        stopReason = `Indeterminate response (HTTP ${res.statusCode}); observation run stopped`;
+        break;
+      }
       const isAccepted = res.statusCode >= 200 && res.statusCode < 300;
       const relativeTimestampMs = reqStart - startVirtualTime;
 
@@ -194,17 +255,13 @@ export async function performControlledObservationRun(repository, {
         stopReason = `Retry-After header present (${extractedLimits.retryAfterSeconds}s)`;
         break;
       }
-      if (res.statusCode === 401 || res.statusCode === 403) {
-        stopReason = `Authentication/authorization failure (HTTP ${res.statusCode})`;
-        break;
-      }
-      if (res.statusCode >= 300 && res.statusCode < 400) {
-        stopReason = `Unexpected redirect (HTTP ${res.statusCode})`;
-        break;
-      }
     }
   } finally {
     await releaseSlot();
+  }
+
+  if (observations.length === 0) {
+    return { id: null, profileId, observationCount: 0, stopReason, trace: null, records, createdAt: null };
   }
 
   const durationMs = observations.length > 0 ? observations.at(-1).timestampMs : 0;

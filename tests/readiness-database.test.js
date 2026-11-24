@@ -63,6 +63,21 @@ test('readiness: incomplete and fully migrated schemas are distinguished on Post
       `INSERT INTO _prisma_migrations (id, checksum, finished_at, migration_name)
        VALUES ('003', 'x', now(), '003_auth_and_platform')`,
     );
+    await assert.rejects(createRepositories(pool).checkReady(), DatabaseOperationError);
+    await pool.query(
+      `INSERT INTO _prisma_migrations (id, checksum, finished_at, migration_name)
+       VALUES ('004', 'x', now(), '004_analysis_ownership')`,
+    );
+    await assert.rejects(createRepositories(pool).checkReady(), DatabaseOperationError);
+    await pool.query(
+      `INSERT INTO _prisma_migrations (id, checksum, finished_at, migration_name)
+       VALUES ('005', 'x', now(), '005_session_activity')`,
+    );
+    await assert.rejects(createRepositories(pool).checkReady(), DatabaseOperationError);
+    await pool.query(
+      `INSERT INTO _prisma_migrations (id, checksum, finished_at, migration_name)
+       VALUES ('006', 'x', now(), '006_lease_ownership')`,
+    );
     assert.equal(await createRepositories(pool).checkReady(), true);
     assert.equal(await createRepositories(prisma).checkReady(), true);
   } finally {

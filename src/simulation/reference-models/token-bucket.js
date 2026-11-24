@@ -7,6 +7,7 @@ export class ReferenceTokenBucket extends ReferenceLimiter {
     const { capacity, refillRatePerSecond } = parameters;
     requirePositiveFinite(capacity, 'capacity');
     requirePositiveFinite(refillRatePerSecond, 'refillRatePerSecond');
+    if (capacity > Number.MAX_SAFE_INTEGER) throw new RangeError('capacity cannot exceed the largest safely representable token count');
     super('token-bucket', { capacity, refillRatePerSecond });
     this.available = capacity;
     this.refilledThroughMs = null;
@@ -20,7 +21,7 @@ export class ReferenceTokenBucket extends ReferenceLimiter {
     }
     this.refilledThroughMs = timestampMs;
 
-    const roundingAllowance = Number.EPSILON * Math.max(1, this.parameters.capacity, this.available) * 4;
+    const roundingAllowance = Number.EPSILON * Math.max(1, this.available) * 4;
     const accepted = this.available + roundingAllowance >= 1;
     if (accepted) this.available = Math.max(0, this.available - 1);
     return {

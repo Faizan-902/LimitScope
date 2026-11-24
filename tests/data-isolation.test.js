@@ -4,6 +4,10 @@ import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { createApp } from '../src/server/app.js';
 import { hashToken } from '../src/server/auth/tokens.js';
+import { buildObservableTrace } from '../src/simulation/observable-trace.js';
+import { getPrismaClient, disconnectPrisma } from '../src/db/prisma.js';
+import { createRepositories } from '../src/db/repositories.js';
+import { requireTestDatabase } from './support/test-database.js';
 
 function createMultiUserFixture() {
   const tables = {
@@ -13,6 +17,10 @@ function createMultiUserFixture() {
     snapshots: new Map(),
     sessions: new Map(),
     users: new Map(),
+    inferences: new Map(),
+    simulations: new Map(),
+    experiments: new Map(),
+    benchmarks: new Map(),
   };
 
   const userAlice = { id: 'user-alice-0001', email: 'alice@example.test', emailVerified: true };
@@ -96,6 +104,22 @@ function createMultiUserFixture() {
     async getObservationImport(id) {
       return tables.imports.get(id) ?? null;
     },
+    async deleteObservationImport(id, profileId) {
+      if (tables.imports.get(id)?.profile_id !== profileId) return false;
+      return tables.imports.delete(id);
+    },
+    async createInference(record) {
+      tables.inferences.set(record.id, { ...record, trace_hash: record.traceHash });
+      return { id: record.id, createdAt: new Date() };
+    },
+    async getInference(id, userId) { const row = tables.inferences.get(id); return row?.userId === userId ? row : null; },
+    async createSimulation(record) { tables.simulations.set(record.id, record); return { id: record.id }; },
+    async getSimulation(id, userId) { const row = tables.simulations.get(id); return row?.userId === userId ? row : null; },
+    async createExperiment(record) { tables.experiments.set(record.id, record); return { id: record.id }; },
+    async getExperiment(id, userId) { const row = tables.experiments.get(id); return row?.userId === userId ? row : null; },
+    async createBenchmark(record) { tables.benchmarks.set(record.id, record); return { id: record.id }; },
+    async getBenchmark(id, userId) { const row = tables.benchmarks.get(id); return row?.userId === userId ? row : null; },
+    async listBenchmarks(limit, userId) { return [...tables.benchmarks.values()].filter((row) => row.userId === userId).slice(0, limit); },
     async listObservationImports(profileId) {
       return [...tables.imports.values()].filter((item) => item.profile_id === profileId);
     },
@@ -108,6 +132,14 @@ function createMultiUserFixture() {
     },
     async getClientPolicy(profileId) {
       return tables.policies.get(profileId) ?? null;
+    },
+    async deleteAnalysis(kind, id, userId) {
+      const mapKey = kind === 'simulation' ? 'simulations' : kind === 'inference' ? 'inferences' : kind === 'experiment' ? 'experiments' : kind === 'benchmark' ? 'benchmarks' : null;
+      if (!mapKey) return false;
+      const row = tables[mapKey].get(id);
+      if (!row || row.userId !== userId) return false;
+      tables[mapKey].delete(id);
+      return true;
     },
   };
 
@@ -124,15 +156,84 @@ async function withApi(options, run) {
   }
 }
 
+test('policy evidence matches a PostgreSQL JSONB import after persistence', async (t) => {
+  if (!requireTestDatabase(t)) return;
+  const prisma = getPrismaClient();
+  const repository = createRepositories(prisma);
+  const userId = randomUUID();
+  const otherUserId = randomUUID();
+  const token = randomUUID();
+  const otherToken = randomUUID();
+  let inferenceId;
+  let profileId;
+  try {
+    await repository.createUser({ id: userId, email: `${userId}@example.test`, passwordHash: null });
+    await repository.createSession({ id: randomUUID(), userId, sessionTokenHash: hashToken(token), expiresAt: new Date(Date.now() + 60000) });
+    await repository.createUser({ id: otherUserId, email: `${otherUserId}@example.test`, passwordHash: null });
+    await repository.createSession({ id: randomUUID(), userId: otherUserId, sessionTokenHash: hashToken(otherToken), expiresAt: new Date(Date.now() + 60000) });
+    await withApi({ repository, benchmarkRunner: () => ({ seed: 7, summary: { trialCount: 1 } }) }, async (base) => {
+      const post = (path, body, bearer = token) => fetch(`${base}${path}`, {
+        method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${bearer}` }, body: JSON.stringify(body),
+      });
+      const profile = await (await post('/api-profiles', { name: 'JSONB test' })).json();
+      profileId = profile.id;
+      const imported = await (await post(`/api-profiles/${profile.id}/imports`, {
+        format: 'json', content: JSON.stringify([{ timestamp: 0, status: 200 }, { timestamp: 1, status: 429 }]),
+      })).json();
+      const inference = await (await post('/inference', {
+        trace: buildObservableTrace(imported.trace), searchSpace: { 'fixed-window': { limit: [1], windowMs: [1000] } },
+      })).json();
+      inferenceId = inference.id;
+      const response = await post(`/api-profiles/${profile.id}/policy`, { inferenceId, importId: imported.id });
+      assert.equal(response.status, 201, JSON.stringify(await response.clone().json()));
+      assert.equal((await response.json()).leadingModel, 'fixed-window');
+
+      const simulation = await (await post('/simulations', {
+        model: 'fixed-window', parameters: { limit: 1, windowMs: 100 }, workload: { type: 'burst' }, requestCount: 2, durationMs: 0,
+      })).json();
+      const experiment = await (await post('/experiments', {
+        trace: buildObservableTrace(imported.trace), searchSpace: { 'fixed-window': { limit: [1], windowMs: [1000] } },
+      })).json();
+      const benchmark = await (await post('/benchmarks', {})).json();
+      for (const [path, id] of [['simulations', simulation.id], ['inference', inference.id], ['experiments', experiment.id], ['benchmarks', benchmark.id]]) {
+        assert.ok(id, `missing ${path} ID`);
+        assert.equal((await fetch(`${base}/${path}/${id}`, { headers: { authorization: `Bearer ${token}` } })).status, 200);
+        assert.equal((await fetch(`${base}/${path}/${id}`, { headers: { authorization: `Bearer ${otherToken}` } })).status, 404);
+      }
+      assert.equal((await (await fetch(`${base}/benchmarks`, { headers: { authorization: `Bearer ${otherToken}` } })).json()).items.length, 0);
+      const otherInference = await (await post('/inference', {
+        trace: buildObservableTrace(imported.trace), searchSpace: { 'fixed-window': { limit: [1], windowMs: [1000] } },
+      }, otherToken)).json();
+      assert.equal((await post(`/api-profiles/${profile.id}/policy`, { inferenceId: otherInference.id, importId: imported.id })).status, 404);
+      for (const [path, id] of [['simulations', simulation.id], ['inference', inference.id], ['experiments', experiment.id], ['benchmarks', benchmark.id]]) {
+        assert.equal((await fetch(`${base}/${path}/${id}`, { method: 'DELETE', headers: { authorization: `Bearer ${otherToken}` } })).status, 404);
+        assert.equal((await fetch(`${base}/${path}/${id}`, { method: 'DELETE', headers: { authorization: `Bearer ${token}` } })).status, 204);
+        assert.equal((await fetch(`${base}/${path}/${id}`, { headers: { authorization: `Bearer ${token}` } })).status, 404);
+      }
+    });
+  } finally {
+    if (inferenceId) await prisma.inferenceRun.deleteMany({ where: { id: inferenceId } });
+    if (profileId) await prisma.apiProfile.deleteMany({ where: { id: profileId } });
+    await prisma.user.deleteMany({ where: { id: userId } });
+    await prisma.user.deleteMany({ where: { id: otherUserId } });
+    await disconnectPrisma();
+  }
+});
+
 test('Two-User Data Isolation and IDOR Defense', async () => {
   const repository = createMultiUserFixture();
   const aliceHeaders = { authorization: `Bearer ${repository.aliceToken}` };
   const bobHeaders = { authorization: `Bearer ${repository.bobToken}` };
 
-  await withApi({ repository }, async (base) => {
+  await withApi({ repository, requestGuardOptions: { expensive: { maxRequests: 50, windowMs: 60000 } } }, async (base) => {
     // 1. Unauthenticated requests are rejected across all private endpoints with 401
     const testUUID = randomUUID();
     const unauthChecks = [
+      ...['simulations', 'inference', 'experiments', 'benchmarks'].flatMap((path) => [
+        fetch(`${base}/${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }),
+        fetch(`${base}/${path}/${testUUID}`),
+      ]),
+      fetch(`${base}/benchmarks`),
       fetch(`${base}/api-profiles`),
       fetch(`${base}/api-profiles`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name: 'Test' }) }),
       fetch(`${base}/api-profiles/${testUUID}`),
@@ -147,6 +248,7 @@ test('Two-User Data Isolation and IDOR Defense', async () => {
       fetch(`${base}/api-profiles/${testUUID}/imports`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }),
       fetch(`${base}/api-profiles/${testUUID}/import-preview`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }),
       fetch(`${base}/observation-imports/${testUUID}`),
+      fetch(`${base}/observation-imports/${testUUID}`, { method: 'DELETE' }),
     ];
 
     for (const promise of unauthChecks) {
@@ -174,6 +276,15 @@ test('Two-User Data Isolation and IDOR Defense', async () => {
     assert.equal(aliceCreateRes.status, 201);
     const aliceProfile = await aliceCreateRes.json();
     assert.equal(aliceProfile.userId, repository.userAlice.id);
+
+    for (const body of [{}, { authAck: 1 }, { authAck: 'true' }]) {
+      for (const operation of ['inspect', 'observe']) {
+        const denied = await fetch(`${base}/api-profiles/${aliceProfile.id}/${operation}`, {
+          method: 'POST', headers: { 'content-type': 'application/json', ...aliceHeaders }, body: JSON.stringify(body),
+        });
+        assert.equal(denied.status, 400);
+      }
+    }
 
     // 4. Bob lists profiles: Alice's profile is NOT returned
     const bobListRes = await fetch(`${base}/api-profiles`, { headers: bobHeaders });
@@ -276,6 +387,45 @@ test('Two-User Data Isolation and IDOR Defense', async () => {
     });
     assert.equal(aliceGetImportRes.status, 200);
 
+    const trace = buildObservableTrace(aliceImport.trace);
+    const infer = await fetch(`${base}/inference`, {
+      method: 'POST', headers: { 'content-type': 'application/json', ...aliceHeaders },
+      body: JSON.stringify({ trace, searchSpace: { 'fixed-window': { limit: [1], windowMs: [1000] } } }),
+    });
+    assert.equal(infer.status, 201);
+    const inference = await infer.json();
+    assert.equal((await fetch(`${base}/inference/${inference.id}`, { headers: aliceHeaders })).status, 200);
+    assert.equal((await fetch(`${base}/inference/${inference.id}`, { headers: bobHeaders })).status, 404);
+    const policyRequest = (profileId, headers, body) => fetch(`${base}/api-profiles/${profileId}/policy`, {
+      method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body),
+    });
+    const evidence = { inferenceId: inference.id, importId: aliceImport.id };
+    const matchedPolicy = await policyRequest(aliceProfile.id, aliceHeaders, evidence);
+    assert.equal(matchedPolicy.status, 201);
+    assert.equal((await matchedPolicy.json()).leadingModel, 'fixed-window');
+    assert.equal((await policyRequest(aliceProfile.id, bobHeaders, evidence)).status, 404);
+    assert.equal((await policyRequest(aliceProfile.id, aliceHeaders, { inferenceResult: inference.result })).status, 422);
+    assert.equal((await policyRequest(aliceProfile.id, aliceHeaders, { inferenceId: inference.id })).status, 422);
+
+    const altered = structuredClone(trace);
+    altered.observations[0].accepted = !altered.observations[0].accepted;
+    const otherInference = await fetch(`${base}/inference`, {
+      method: 'POST', headers: { 'content-type': 'application/json', ...aliceHeaders },
+      body: JSON.stringify({ trace: altered, searchSpace: { 'fixed-window': { limit: [1], windowMs: [1000] } } }),
+    });
+    const otherId = (await otherInference.json()).id;
+    assert.equal((await policyRequest(aliceProfile.id, aliceHeaders, { inferenceId: otherId, importId: aliceImport.id })).status, 422);
+
+    const bobCreate = await fetch(`${base}/api-profiles`, {
+      method: 'POST', headers: { 'content-type': 'application/json', ...bobHeaders }, body: JSON.stringify({ name: 'Bob API' }),
+    });
+    const bobProfile = await bobCreate.json();
+    assert.equal((await policyRequest(bobProfile.id, bobHeaders, evidence)).status, 404);
+    assert.equal((await fetch(`${base}/observation-imports/${aliceImport.id}`, { method: 'DELETE', headers: bobHeaders })).status, 404);
+    assert.equal(repository.tables.imports.has(aliceImport.id), true);
+    assert.equal((await fetch(`${base}/observation-imports/${aliceImport.id}`, { method: 'DELETE', headers: aliceHeaders })).status, 204);
+    assert.equal((await fetch(`${base}/observation-imports/${aliceImport.id}`, { headers: aliceHeaders })).status, 404);
+
     // 9. IDOR on Client Policy Advisor and Simulator
     // Bob attempts to generate policy for Alice's profile -> 404
     const bobPolicyCreateRes = await fetch(`${base}/api-profiles/${aliceProfile.id}/policy`, {
@@ -354,5 +504,69 @@ test('Two-User Data Isolation and IDOR Defense', async () => {
     });
     assert.equal(aliceDeleteRes.status, 200);
     assert.equal(repository.tables.profiles.has(aliceProfile.id), false);
+
+    // 12. Cross-user IDOR on simulations, experiments, benchmarks
+    const simCreateRes = await fetch(`${base}/simulations`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...aliceHeaders },
+      body: JSON.stringify({
+        model: 'fixed-window',
+        parameters: { limit: 10, windowMs: 1000 },
+        workload: { type: 'burst' },
+        requestCount: 5,
+        durationMs: 0,
+      }),
+    });
+    assert.equal(simCreateRes.status, 201);
+    const aliceSim = await simCreateRes.json();
+
+    const expCreateRes = await fetch(`${base}/experiments`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...aliceHeaders },
+      body: JSON.stringify({
+        trace,
+        searchSpace: { 'fixed-window': { limit: [1], windowMs: [1000] } },
+      }),
+    });
+    assert.equal(expCreateRes.status, 201);
+    const aliceExp = await expCreateRes.json();
+
+    const benchCreateRes = await fetch(`${base}/benchmarks`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...aliceHeaders },
+      body: JSON.stringify({}),
+    });
+    assert.equal(benchCreateRes.status, 201);
+    const aliceBench = await benchCreateRes.json();
+
+    // Bob cannot read Alice's simulation, inference, experiment, or benchmark
+    for (const [path, id] of [
+      ['simulations', aliceSim.id],
+      ['inference', inference.id],
+      ['experiments', aliceExp.id],
+      ['benchmarks', aliceBench.id],
+    ]) {
+      const bobGet = await fetch(`${base}/${path}/${id}`, { headers: bobHeaders });
+      assert.equal(bobGet.status, 404, `Bob should get 404 on ${path}/${id}`);
+
+      const aliceGet = await fetch(`${base}/${path}/${id}`, { headers: aliceHeaders });
+      assert.equal(aliceGet.status, 200, `Alice should get 200 on ${path}/${id}`);
+
+      const bobDel = await fetch(`${base}/${path}/${id}`, { method: 'DELETE', headers: bobHeaders });
+      assert.equal(bobDel.status, 404, `Bob should get 404 deleting ${path}/${id}`);
+    }
+
+    // Benchmarks listing is scoped to current user
+    const bobBenchList = await (await fetch(`${base}/benchmarks`, { headers: bobHeaders })).json();
+    assert.equal(bobBenchList.items.length, 0);
+
+    const aliceBenchList = await (await fetch(`${base}/benchmarks`, { headers: aliceHeaders })).json();
+    assert.equal(aliceBenchList.items.length, 1);
+    assert.equal(aliceBenchList.items[0].id, aliceBench.id);
+
+    // Alice deletes her own simulation -> 204
+    const aliceDelSim = await fetch(`${base}/simulations/${aliceSim.id}`, { method: 'DELETE', headers: aliceHeaders });
+    assert.equal(aliceDelSim.status, 204);
+    assert.equal((await fetch(`${base}/simulations/${aliceSim.id}`, { headers: aliceHeaders })).status, 404);
   });
 });

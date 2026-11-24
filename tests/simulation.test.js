@@ -10,6 +10,8 @@ import {
   TokenBucketLimiter,
   VirtualClock,
 } from '../src/simulation/index.js';
+import { createReferenceModel } from '../src/simulation/reference-models/index.js';
+import { simulatePolicy } from '../src/simulation/policy-simulator.js';
 
 test('virtual clock advances by durations and timestamps without changing on equal boundaries', () => {
   const clock = new VirtualClock();
@@ -149,6 +151,18 @@ test('token bucket starts full, exhausts, refills at exact boundaries, and caps 
   assert.ok(afterLongIdle.tokens <= afterLongIdle.capacity);
 });
 
+test('token bucket rejects capacities that cannot lose one token exactly', () => {
+  for (const create of [
+    (capacity) => new TokenBucketLimiter({ capacity, refillRatePerSecond: 1 }),
+    (capacity) => createReferenceModel('token-bucket', { capacity, refillRatePerSecond: 1 }),
+  ]) {
+    assert.throws(() => create(1e16), /capacity/);
+    const limiter = create(Number.MAX_SAFE_INTEGER);
+    const first = 'process' in limiter ? limiter.process(0) : limiter.decide(0);
+    assert.equal(first.tokens, Number.MAX_SAFE_INTEGER - 1);
+  }
+});
+
 test('token bucket tolerates floating-point rounding at a theoretical one-token boundary', () => {
   const limiter = new TokenBucketLimiter({ capacity: 1, refillRatePerSecond: 3 });
   assert.equal(limiter.process(0).accepted, true);
@@ -221,4 +235,44 @@ test('factory-created limiter runs produce identical structured decisions', () =
   };
 
   assert.deepEqual(run(), run());
+});
+
+test('policy simulation reports improvement.isRegression accurately', () => {
+  // Scenario 1: Regression (pacedRejected > naiveRejected)
+  const regression = simulatePolicy({
+    parameters: { limit: 1, windowMs: 10 },
+    policy: { suggestedIntervalMs: { value: 1 } },
+    workload: { count: 30 },
+  });
+  assert.equal(regression.improvement.isRegression, true);
+  assert.ok(regression.paced.rejected > regression.naive.rejected);
+
+  // Scenario 2: Improvement (pacedRejected <= naiveRejected)
+  const improvement = simulatePolicy({
+    model: 'fixed-window',
+    parameters: { limit: 5, windowMs: 1000 },
+    policy: { suggestedIntervalMs: { value: 120 } },
+    workload: { count: 20 },
+  });
+  assert.equal(improvement.improvement.isRegression, false);
+  assert.ok(improvement.paced.rejected <= improvement.naive.rejected);
+});
+
+test('sliding counter clamps previousWeight to [0, 1] on large timestamp boundaries', () => {
+  const limiter = new SlidingCounterLimiter({ limit: 10, windowMs: 1000 });
+  const refLimiter = createReferenceModel('sliding-counter', { limit: 10, windowMs: 1000 });
+
+  const largeTimestamp = 1_000_000_000_000_000;
+  const d1 = limiter.process(largeTimestamp);
+  const r1 = refLimiter.decide(largeTimestamp);
+  assert.equal(d1.accepted, true);
+  assert.equal(r1.accepted, true);
+
+  // Window boundary with large timestamp
+  const d2 = limiter.process(largeTimestamp + 1000);
+  const r2 = refLimiter.decide(largeTimestamp + 1000);
+  assert.equal(d2.accepted, true);
+  assert.equal(r2.accepted, true);
+  assert.ok(d2.estimatedCount >= 0 && d2.estimatedCount <= 10);
+  assert.ok(r2.estimatedCount >= 0 && r2.estimatedCount <= 10);
 });

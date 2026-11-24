@@ -12,6 +12,7 @@ export const HOST_CSRF_COOKIE_NAME = '__Host-limitscope_csrf';
 
 const ABSOLUTE_EXPIRY_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 const IDLE_EXPIRY_MS = 24 * 60 * 60 * 1000; // 24 hours
+const ACTIVITY_WRITE_INTERVAL_MS = 60 * 1000;
 
 // `__Host-` requires Secure, Path=/, and no Domain. Only hosted deployments are
 // guaranteed to be HTTPS, so local HTTP development keeps the legacy names.
@@ -67,18 +68,22 @@ export function generateCsrfToken() {
   return randomBytes(16).toString('hex');
 }
 
-export async function createNewSession(repository, { userId, ipAddress, userAgent }) {
+export async function createNewSession(repository, { userId, ipAddress, userAgent, expectedPasswordHash, previousSessionTokenHash }) {
   const plaintextToken = generateSecureToken();
   const sessionTokenHash = hashToken(plaintextToken);
   const expiresAt = new Date(Date.now() + ABSOLUTE_EXPIRY_MS);
 
-  await repository.createSession({
+  const created = await repository.createSession({
     sessionTokenHash,
     userId,
     expiresAt,
     ipAddress,
     userAgent,
+    expectedPasswordHash,
+    previousSessionTokenHash,
   });
+
+  if (created === false) return null;
 
   return { plaintextToken, expiresAt };
 }
@@ -130,15 +135,17 @@ export async function validateSession(repository, sessionToken) {
 
   // Check absolute expiry
   const now = new Date();
-  if (now > session.expiresAt) return null;
+  if (now >= session.expiresAt) return null;
 
-  // Check idle expiry: if createdAt is too old relative to idle timeout
-  const lastActive = session.createdAt ? new Date(session.createdAt) : null;
-  if (lastActive && (now.getTime() - lastActive.getTime() > IDLE_EXPIRY_MS)) {
-    if (repository.revokeSession) {
-      await repository.revokeSession(sessionTokenHash).catch(() => {});
-    }
-    return null;
+  const lastActive = session.lastActivityAt ? new Date(session.lastActivityAt) : session.createdAt ? new Date(session.createdAt) : null;
+  if (lastActive && now.getTime() - lastActive.getTime() >= IDLE_EXPIRY_MS) return null;
+  if (lastActive && now.getTime() - lastActive.getTime() >= ACTIVITY_WRITE_INTERVAL_MS) {
+    if (!repository.touchSession) return null;
+    const touched = await repository.touchSession(sessionTokenHash, {
+      now,
+      idleCutoff: new Date(now.getTime() - IDLE_EXPIRY_MS),
+    });
+    if (!touched) return null;
   }
 
   return session;

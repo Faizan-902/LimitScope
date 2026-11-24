@@ -79,6 +79,15 @@ test('SMTP transport options include connection, greeting, and socket timeouts p
   });
 });
 
+test('hosted SMTP requires encrypted transport on nonstandard ports', () => {
+  const starttls = hosted({ SMTP_PORT: '2525', SMTP_SECURE: 'false' }).email;
+  assert.equal(starttls.requireTLS, true);
+  assert.equal(createSmtpTransportOptions(starttls).requireTLS, true);
+  const implicit = hosted({ SMTP_PORT: '465', SMTP_SECURE: 'true' }).email;
+  assert.equal(implicit.secure, true);
+  assert.equal(createSmtpTransportOptions(implicit).secure, true);
+});
+
 test('authentication emails use the configured public origin and never fall back to localhost in hosted mode', async () => {
   const sent = [];
   const service = createEmailService({

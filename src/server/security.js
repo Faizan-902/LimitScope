@@ -42,6 +42,7 @@ export function createRequestGuards({
   maxConcurrentExpensive = 2,
   maxTrackedClients = 512,
   now = Date.now,
+  rateLimitStore = null,
 } = {}) {
   if (![general.maxRequests, general.windowMs, expensive.maxRequests, expensive.windowMs, maxConcurrentExpensive, maxTrackedClients]
     .every((value) => Number.isSafeInteger(value) && value > 0)) {
@@ -50,6 +51,15 @@ export function createRequestGuards({
   const generalLimit = createFixedWindowLimiter({ ...general, maxClients: maxTrackedClients, now });
   const expensiveLimit = createFixedWindowLimiter({ ...expensive, maxClients: maxTrackedClients, now });
   let activeExpensive = 0;
+
+  async function consume(request, kind, config, localLimiter) {
+    if (!rateLimitStore) return { ...localLimiter(resolveClientIp(request)), limit: config.maxRequests };
+    try {
+      return await rateLimitStore.consume(`api:${kind}:${resolveClientIp(request)}`, { limit: config.maxRequests, windowMs: config.windowMs });
+    } catch {
+      throw new ApiError(503, 'RATE_LIMIT_UNAVAILABLE', 'API rate limiting is temporarily unavailable');
+    }
+  }
 
   function applyRateLimit(response, result, label) {
     response.set('RateLimit-Limit', String(result.limit));
@@ -61,32 +71,34 @@ export function createRequestGuards({
     return true;
   }
 
-  const generalMiddleware = (request, response, next) => {
-    const result = generalLimit(resolveClientIp(request));
-    result.limit = general.maxRequests;
-    if (!applyRateLimit(response, result, 'API requests')) next();
+  const generalMiddleware = async (request, response, next) => {
+    try {
+      const result = await consume(request, 'general', general, generalLimit);
+      if (!applyRateLimit(response, result, 'API requests')) next();
+    } catch (error) { next(error); }
   };
 
-  const expensiveMiddleware = (request, response, next) => {
+  const expensiveMiddleware = async (request, response, next) => {
     if (request.method !== 'POST' || (!EXPENSIVE_PATHS.has(request.path) && !/^\/api-profiles\/[0-9a-f-]+\/imports$/i.test(request.path))) return next();
-    const result = expensiveLimit(resolveClientIp(request));
-    result.limit = expensive.maxRequests;
-    if (applyRateLimit(response, result, 'simulation and analysis operations')) return;
-    if (activeExpensive >= maxConcurrentExpensive) {
-      response.set('Retry-After', '1');
-      response.status(429).json({ error: { code: 'COMPUTATION_BUSY', message: 'All bounded computation slots are in use; retry shortly' } });
-      return;
-    }
-    activeExpensive += 1;
-    let released = false;
-    const release = () => {
-      if (released) return;
-      released = true;
-      activeExpensive -= 1;
-    };
-    response.once('finish', release);
-    response.once('close', release);
-    next();
+    try {
+      const result = await consume(request, 'expensive', expensive, expensiveLimit);
+      if (applyRateLimit(response, result, 'simulation and analysis operations')) return;
+      if (activeExpensive >= maxConcurrentExpensive) {
+        response.set('Retry-After', '1');
+        response.status(429).json({ error: { code: 'COMPUTATION_BUSY', message: 'All bounded computation slots are in use; retry shortly' } });
+        return;
+      }
+      activeExpensive += 1;
+      let released = false;
+      const release = () => {
+        if (released) return;
+        released = true;
+        activeExpensive -= 1;
+      };
+      response.once('finish', release);
+      response.once('close', release);
+      next();
+    } catch (error) { next(error); }
   };
 
   return Object.freeze({ generalMiddleware, expensiveMiddleware });

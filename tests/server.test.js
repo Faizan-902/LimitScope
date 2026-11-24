@@ -8,7 +8,19 @@ import test from 'node:test';
 import { createApp } from '../src/server/app.js';
 import { DatabaseCapacityError, DatabaseOperationError } from '../src/db/errors.js';
 import { generateTrace } from '../src/simulation/index.js';
+import { buildObservableTrace } from '../src/simulation/observable-trace.js';
 import { IMPORT_LIMITS, normalizeImport } from '../src/server/observations.js';
+import { createRequestGuards } from '../src/server/security.js';
+import { createSharedRateLimitStore } from '../src/server/auth/rate-limit-store.js';
+
+// Analysis routes are authenticated; these tests use a fixture identity unless
+// they explicitly exercise authentication in the isolation suite.
+const fetch = (url, options = {}) => {
+  if (/\/api\/v1\/(simulations|inference|experiments|benchmarks)(?:[/?]|$)/.test(String(url))) {
+    return globalThis.fetch(url, { ...options, headers: { authorization: 'Bearer mock-token', ...options.headers } });
+  }
+  return globalThis.fetch(url, options);
+};
 
 function fixtureRepository() {
   const tables = { simulations: new Map(), inferences: new Map(), experiments: new Map(), benchmarks: new Map(), profiles: new Map(), imports: new Map() };
@@ -26,14 +38,14 @@ function fixtureRepository() {
     async revokeSession() { return { count: 1 }; },
     async findUserByEmail() { return null; },
     async createSimulation(record) { tables.simulations.set(record.id, record); return { id: record.id, createdAt: '2026-01-01T00:00:00.000Z' }; },
-    async getSimulation(id) { return tables.simulations.get(id) ?? null; },
-    async createInference(record) { tables.inferences.set(record.id, record); return { id: record.id, createdAt: '2026-01-01T00:00:00.000Z' }; },
-    async getInference(id) { return tables.inferences.get(id) ?? null; },
+    async getSimulation(id, userId) { const record = tables.simulations.get(id); return record?.userId === userId ? record : null; },
+    async createInference(record) { tables.inferences.set(record.id, { ...record, trace_hash: record.traceHash }); return { id: record.id, createdAt: '2026-01-01T00:00:00.000Z' }; },
+    async getInference(id, userId) { const record = tables.inferences.get(id); return record?.userId === userId ? record : null; },
     async createExperiment(record) { tables.experiments.set(record.id, record); return { id: record.id, createdAt: '2026-01-01T00:00:00.000Z' }; },
-    async getExperiment(id) { return tables.experiments.get(id) ?? null; },
+    async getExperiment(id, userId) { const record = tables.experiments.get(id); return record?.userId === userId ? record : null; },
     async createBenchmark(record) { tables.benchmarks.set(record.id, record); return { id: record.id, createdAt: '2026-01-01T00:00:00.000Z' }; },
-    async listBenchmarks(limit) { return [...tables.benchmarks.values()].slice(0, limit); },
-    async getBenchmark(id) { return tables.benchmarks.get(id) ?? null; },
+    async listBenchmarks(limit, userId) { return [...tables.benchmarks.values()].filter((record) => record.userId === userId).slice(0, limit); },
+    async getBenchmark(id, userId) { const record = tables.benchmarks.get(id); return record?.userId === userId ? record : null; },
     async createApiProfile(record) {
       const stored = { ...record, userId: record.userId ?? 'user-1' };
       tables.profiles.set(record.id, stored);
@@ -41,7 +53,7 @@ function fixtureRepository() {
     },
     async listApiProfiles() { return [...tables.profiles.values()]; },
     async getApiProfile(id) { return tables.profiles.get(id) ?? null; },
-    async createObservationImport(record) { tables.imports.set(record.id, record); return { id: record.id, profile_id: record.profileId, source_format: record.format, observation_count: record.records.length, created_at: 'now' }; },
+    async createObservationImport(record) { tables.imports.set(record.id, { ...record, profile_id: record.profileId }); return { id: record.id, profile_id: record.profileId, source_format: record.format, observation_count: record.records.length, created_at: 'now' }; },
     async getObservationImport(id) { return tables.imports.get(id) ?? null; },
     async listObservationImports(profileId) { return [...tables.imports.values()].filter((record) => record.profileId === profileId); },
   };
@@ -113,6 +125,75 @@ test('observation imports reject ambiguous status, unsafe timestamp formats, and
   assert.throws(() => normalizeImport('[{"timestamp":1,"accepted":true,"requestId":"Bearer secret"}]', { format: 'json' }), /credential-like/);
   assert.throws(() => normalizeImport('[{"timestamp":"2026-01-01 00:00:00","accepted":true}]', { format: 'json' }), /ISO 8601/);
   assert.throws(() => normalizeImport('x'.repeat(IMPORT_LIMITS.maxBytes + 1), { format: 'json' }), /exceeds/);
+  for (const status of ['nope', '200.5', 'Infinity', 700, 0, '0xC8']) {
+    assert.throws(
+      () => normalizeImport(JSON.stringify([{ timestamp: 0, status, accepted: true }]), { format: 'json' }),
+      /invalid HTTP status/,
+      String(status),
+    );
+  }
+  assert.equal(normalizeImport('[{"timestamp":0,"accepted":true}]', { format: 'json' }).records[0].status, null);
+  assert.equal(normalizeImport('timestamp,status,accepted\n0, 200 ,true', { format: 'csv' }).records[0].status, 200);
+});
+
+test('observation normalization rejects unrepresentable timestamps and traces over one day', () => {
+  for (const timestamps of [[1e308], [-1e308, 1e308], [0, 86_400_001]]) {
+    const content = JSON.stringify(timestamps.map((value) => ({ timestamp: value, accepted: true })));
+    assert.throws(() => normalizeImport(content, { format: 'json' }), /timestamp|duration/i);
+  }
+  assert.equal(normalizeImport('[{"timestamp":0,"accepted":true},{"timestamp":86400000,"accepted":false}]', { format: 'json' }).trace.metadata.durationMs, 86_400_000);
+});
+
+test('observation preview and persistence reject an invalid time span before storage', async () => {
+  const repository = fixtureRepository();
+  const headers = { authorization: 'Bearer mock-token' };
+  await withApi({ repository }, async (base) => {
+    const profileResponse = await jsonRequest(base, '/api-profiles', { name: 'Timestamp validation' }, { headers });
+    assert.equal(profileResponse.status, 201);
+    const { id } = await profileResponse.json();
+    const payload = { format: 'json', content: '[{"timestamp":0,"accepted":true},{"timestamp":86400001,"accepted":false}]' };
+    for (const route of ['import-preview', 'imports']) {
+      const response = await jsonRequest(base, `/api-profiles/${id}/${route}`, payload, { headers });
+      assert.equal(response.status, 422, route);
+    }
+    assert.equal(repository.tables.imports.size, 0);
+  });
+});
+
+test('policy API rejects an inferred interval that cannot be represented safely', async () => {
+  const repository = fixtureRepository();
+  const headers = { authorization: 'Bearer mock-token' };
+  await withApi({ repository }, async (base) => {
+    const profile = await (await jsonRequest(base, '/api-profiles', { name: 'Tiny refill rate' }, { headers })).json();
+    const imported = await (await jsonRequest(base, `/api-profiles/${profile.id}/imports`, {
+      format: 'json', content: '[{"timestamp":0,"status":200},{"timestamp":1,"status":429}]',
+    }, { headers })).json();
+    const inference = await (await jsonRequest(base, '/inference', {
+      trace: buildObservableTrace(imported.trace),
+      searchSpace: { 'token-bucket': { capacity: [1], refillRatePerSecond: [1e-308] } },
+    }, { headers })).json();
+    const policy = await jsonRequest(base, `/api-profiles/${profile.id}/policy`, {
+      inferenceId: inference.id, importId: imported.id,
+    }, { headers });
+    assert.equal(policy.status, 422);
+    assert.match((await policy.json()).error.message, /pacing interval/);
+  });
+});
+
+test('observation preview and persistence reject malformed statuses before storage', async () => {
+  const repository = fixtureRepository();
+  const headers = { authorization: 'Bearer mock-token' };
+  await withApi({ repository }, async (base) => {
+    const profileResponse = await jsonRequest(base, '/api-profiles', { name: 'Status validation' }, { headers });
+    assert.equal(profileResponse.status, 201);
+    const { id } = await profileResponse.json();
+    const payload = { format: 'json', content: '[{"timestamp":0,"status":"nope","accepted":true}]' };
+    for (const route of ['import-preview', 'imports']) {
+      const response = await jsonRequest(base, `/api-profiles/${id}/${route}`, payload, { headers });
+      assert.equal(response.status, 422, route);
+    }
+    assert.equal(repository.tables.imports.size, 0);
+  });
 });
 
 test('CSV import supports mapped columns, repeated timestamps, and only approved headers', () => {
@@ -123,6 +204,50 @@ test('CSV import supports mapped columns, repeated timestamps, and only approved
   assert.deepEqual(result.records.map((row) => row.requestId), ['b', 'a']);
   assert.deepEqual(result.records.map((row) => row.headers), [{ 'x-ratelimit-limit': '8' }, { 'x-ratelimit-limit': '9' }]);
   assert.equal(JSON.stringify(result).includes('secret'), false);
+});
+
+test('CSV import rejects rows with hidden extra values', () => {
+  assert.throws(
+    () => normalizeImport('timestamp,status\n0,200,429', { format: 'csv' }),
+    /more fields than headers/,
+  );
+  const quoted = normalizeImport('timestamp,status,requestId\n0,200,"alpha,beta"', { format: 'csv' });
+  assert.equal(quoted.records[0].requestId, 'alpha,beta');
+  const escapedQuote = normalizeImport('timestamp,status,requestId\n0,200,"alpha""beta"', { format: 'csv' });
+  assert.equal(escapedQuote.records[0].requestId, 'alpha"beta');
+  assert.throws(
+    () => normalizeImport('timestamp,status,requestId\n0,200,"alpha"suffix', { format: 'csv' }),
+    /invalid quotation/,
+  );
+  assert.throws(
+    () => normalizeImport('timestamp,status,requestId\n0,200,alpha"beta"', { format: 'csv' }),
+    /invalid quotation/,
+  );
+});
+
+test('policy simulation API rejects invalid workload and pacing inputs', async () => {
+  const repository = fixtureRepository();
+  const headers = { authorization: 'Bearer mock-token' };
+  await withApi({ repository }, async (base) => {
+    const profileResponse = await jsonRequest(base, '/api-profiles', { name: 'Policy validation' }, { headers });
+    assert.equal(profileResponse.status, 201);
+    const { id } = await profileResponse.json();
+    const valid = await jsonRequest(base, `/api-profiles/${id}/simulate-policy`, {}, { headers });
+    assert.equal(valid.status, 200);
+    assert.equal((await valid.json()).requestCount, 30);
+    for (const body of [
+      { workload: { count: '5' } },
+      { workload: { count: 0 } },
+      { workload: { count: 5, arrivalPattern: 'steady' } },
+      { workload: { count: 5, ignoredField: true } },
+      { policy: { suggestedIntervalMs: { value: '100' } } },
+      { policy: { suggestedIntervalMs: { value: 0 } } },
+      { model: 'unknown' },
+    ]) {
+      const response = await jsonRequest(base, `/api-profiles/${id}/simulate-policy`, body, { headers });
+      assert.equal(response.status, 422, JSON.stringify(body));
+    }
+  });
 });
 const simpleSearch = { 'fixed-window': { limit: [1, 2], windowMs: [100] } };
 
@@ -187,6 +312,34 @@ test('readiness reports database failure separately from process liveness', asyn
     const body = await response.json();
     assert.equal(body.error.code, 'DATABASE_UNAVAILABLE');
     assert.doesNotMatch(JSON.stringify(body), /stack|credential|postgres/i);
+  });
+});
+
+test('request diagnostics use generated IDs and omit query, body, and error secrets', async () => {
+  const events = [];
+  const repository = fixtureRepository();
+  repository.checkReady = async () => { throw new DatabaseOperationError(); };
+  await withApi({
+    repository,
+    benchmarkRunner: () => { throw new Error('Bearer hidden-error-secret'); },
+    logEvent: (event) => events.push(event),
+  }, async (base) => {
+    const health = await fetch(`${base}/health?token=hidden-query-secret`, { headers: { 'x-request-id': 'attacker-id' } });
+    assert.equal(health.status, 200);
+    const healthId = health.headers.get('x-request-id');
+    assert.match(healthId, /^[0-9a-f-]{36}$/);
+    assert.notEqual(healthId, 'attacker-id');
+    assert.equal((await fetch(new URL('/ready', base))).status, 503);
+    const rejected = await jsonRequest(base, '/benchmarks', { token: 'hidden-body-secret' });
+    assert.equal(rejected.status, 422);
+    const failed = await jsonRequest(base, '/benchmarks', {});
+    assert.equal(failed.status, 500);
+    const failedId = failed.headers.get('x-request-id');
+    assert.ok(events.some((event) => event.event === 'http_request' && event.requestId === healthId && event.route === '/api/v1/health'));
+    assert.ok(events.some((event) => event.event === 'readiness_failure' && event.code === 'DATABASE_UNAVAILABLE'));
+    assert.ok(events.some((event) => event.event === 'request_failure' && event.requestId === failedId && event.route === '/api/v1/benchmarks' && event.code === 'INTERNAL_ERROR'));
+    assert.ok(events.some((event) => event.event === 'http_request' && event.requestId === failedId && event.status === 500 && event.durationMs >= 0));
+    assert.doesNotMatch(JSON.stringify(events), /attacker-id|hidden-query-secret|hidden-body-secret|hidden-error-secret/);
   });
 });
 
@@ -260,6 +413,48 @@ test('general per-peer rate limits also cover read-only API requests', async () 
     assert.equal(limited.status, 429);
     assert.equal((await limited.json()).error.code, 'RATE_LIMITED');
   });
+});
+
+test('shared API request guards enforce one counter across instances and fail closed', async () => {
+  const buckets = new Map();
+  const repository = {
+    async checkAndReserveBudgetBatch(checks) {
+      const check = checks[0];
+      const key = `${check.scopeType}:${check.scopeKey}:${check.windowStart.getTime()}`;
+      const current = buckets.get(key) ?? 0;
+      if (current >= check.limit) return { allowed: false, current };
+      buckets.set(key, current + 1);
+      return { allowed: true, current: current + 1 };
+    },
+  };
+  const makeGuards = (source = repository) => createRequestGuards({
+    general: { maxRequests: 2, windowMs: 60_000 },
+    rateLimitStore: createSharedRateLimitStore({ repository: source, scopeType: 'api_rate_limit', pruneIntervalMs: 1_000_000 }),
+  });
+  const request = { method: 'GET', path: '/health', socket: { remoteAddress: '127.0.0.1' }, app: { get: () => false } };
+  const run = async (guards) => {
+    const headers = {};
+    let nextError;
+    const response = {
+      set: (name, value) => { headers[name] = value; },
+      status(code) { this.statusCode = code; return this; },
+      json(body) { this.body = body; },
+    };
+    await guards.generalMiddleware(request, response, (error) => { nextError = error ?? null; });
+    return { headers, response, nextError };
+  };
+  const first = await run(makeGuards());
+  const second = await run(makeGuards());
+  const third = await run(makeGuards());
+  assert.equal(first.nextError, null);
+  assert.equal(first.headers['RateLimit-Remaining'], '1');
+  assert.equal(second.headers['RateLimit-Remaining'], '0');
+  assert.equal(third.response.statusCode, 429);
+  assert.equal(third.response.body.error.code, 'RATE_LIMITED');
+  assert.equal([...buckets.keys()][0].startsWith('api_rate_limit:api:general:'), true);
+  const unavailable = await run(makeGuards({ async checkAndReserveBudgetBatch() { throw new Error('db unavailable'); } }));
+  assert.equal(unavailable.nextError.code, 'RATE_LIMIT_UNAVAILABLE');
+  assert.equal(unavailable.nextError.status, 503);
 });
 
 test('storage-cap failures return a clear service-unavailable response', async () => {
@@ -460,7 +655,7 @@ test('benchmark endpoint uses the fixed benchmark runner and persists its comple
   });
 });
 
-test('API modules expose no external-target or arbitrary-code execution path', async () => {
+test('top-level API modules do not directly call network or execute caller code', async () => {
   const sources = await Promise.all([
     readFile(new URL('../src/server/app.js', import.meta.url), 'utf8'),
     readFile(new URL('../src/server/routes/v1.js', import.meta.url), 'utf8'),
@@ -484,4 +679,18 @@ test('React source contains no server environment access or Vite secret variable
   const files = await sourceFiles(fileURLToPath(clientDirectory));
   const sources = await Promise.all(files.map((path) => readFile(path, 'utf8')));
   assert.doesNotMatch(sources.join('\n'), /process\.env|import\.meta\.env|VITE_[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|DATABASE)/i);
+});
+
+test('CSV observation import accepts numeric millisecond timestamp strings', () => {
+  const result = normalizeImport('timestamp,status\n1000,200\n1125.5,429', { format: 'csv' });
+  assert.deepEqual(result.trace.observations.map((item) => item.timestampMs), [0, 125.5]);
+  assert.throws(() => normalizeImport('timestamp,status\nInfinity,200', { format: 'csv' }), /Timestamps/);
+});
+
+test('CSV observation import strips UTF-8 BOM', () => {
+  const bomCsv = '\uFEFFtimestamp,status\n100,200\n200,429';
+  const result = normalizeImport(bomCsv, { format: 'csv' });
+  assert.equal(result.records.length, 2);
+  assert.deepEqual(result.trace.observations.map((item) => item.timestampMs), [0, 100]);
+  assert.deepEqual(result.trace.observations.map((item) => item.accepted), [true, false]);
 });

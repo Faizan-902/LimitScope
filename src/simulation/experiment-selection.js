@@ -261,11 +261,9 @@ export function selectExperiment({ trace, searchSpace, inferenceResult, options:
   const allCandidates = searchSpace
     ? expandSearchSpace(searchSpace, options.maxCandidates)
     : candidatesFromInference(inferenceResult, options);
-  const allSchedules = buildSchedules(trace, allCandidates, options);
-  const conservativeWork = allCandidates.length * trace.observations.length
-    + allSchedules.reduce((sum, schedule) => sum + (allCandidates.length * (trace.observations.length + schedule.timestampsMs.length)), 0);
-  if (conservativeWork > Math.min(options.maxCandidateRequestEvaluations, EXPERIMENT_LIMITS.maxCandidateRequestEvaluations)) {
-    throw new RangeError(`Selection requires up to ${conservativeWork} candidate-request evaluations; limit is ${Math.min(options.maxCandidateRequestEvaluations, EXPERIMENT_LIMITS.maxCandidateRequestEvaluations)}`);
+  const rankingWork = allCandidates.length * trace.observations.length;
+  if (rankingWork > Math.min(options.maxCandidateRequestEvaluations, EXPERIMENT_LIMITS.maxCandidateRequestEvaluations)) {
+    throw new RangeError(`Selection requires at least ${rankingWork} candidate-request evaluations; limit is ${Math.min(options.maxCandidateRequestEvaluations, EXPERIMENT_LIMITS.maxCandidateRequestEvaluations)}`);
   }
 
   const inference = searchSpace ? inferTrace({
@@ -283,8 +281,7 @@ export function selectExperiment({ trace, searchSpace, inferenceResult, options:
   const bestMismatchCount = Math.min(...ranking.map((candidate) => candidate.mismatchCount));
   const plausibleCandidates = ranking.filter((candidate) => candidate.mismatchCount <= bestMismatchCount + options.maxMismatchDelta);
   if (plausibleCandidates.length > options.maxCandidates) throw new RangeError('Plausible candidate count exceeds the experiment-selection limit');
-  const plausiblePeriods = new Set(plausibleCandidates.flatMap(candidateIntervals).map(normalizedNumber));
-  const schedules = allSchedules.filter((schedule) => schedule.type !== 'boundary' || plausiblePeriods.has(normalizedNumber(schedule.boundaryIntervalMs)));
+  const schedules = buildSchedules(trace, plausibleCandidates, options);
   const evaluationCount = allCandidates.length * trace.observations.length
     + schedules.reduce((sum, schedule) => sum + (plausibleCandidates.length * (trace.observations.length + schedule.timestampsMs.length)), 0);
   if (evaluationCount > Math.min(options.maxCandidateRequestEvaluations, EXPERIMENT_LIMITS.maxCandidateRequestEvaluations)) {

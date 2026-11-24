@@ -10,6 +10,8 @@ import { createAuthMiddleware } from '../src/server/auth/middleware.js';
 import { createSharedRateLimitStore } from '../src/server/auth/rate-limit-store.js';
 import { createAuthRouter } from '../src/server/routes/auth.js';
 import { hashPassword, verifyPassword, validatePassword } from '../src/server/auth/password.js';
+import { hashToken } from '../src/server/auth/tokens.js';
+import { validateSession } from '../src/server/auth/session.js';
 import { getSentMailLog, clearSentMailLog } from '../src/server/auth/email.js';
 import { requireTestDatabase } from './support/test-database.js';
 
@@ -21,6 +23,34 @@ test('Authentication: Password hashing and validation with Argon2id', async () =
   assert.ok(hash.startsWith('$argon2id$'));
   assert.equal(await verifyPassword(hash, 'CorrectHorseBatteryStaple123!'), true);
   assert.equal(await verifyPassword(hash, 'WrongPassword'), false);
+});
+
+test('active PostgreSQL sessions refresh idle activity without extending absolute expiry', async (t) => {
+  if (!requireTestDatabase(t)) return;
+  const prisma = getPrismaClient();
+  const repository = createRepositories(prisma);
+  const userId = randomUUID();
+  const token = randomUUID();
+  const tokenHash = hashToken(token);
+  const now = Date.now();
+  try {
+    await repository.createUser({ id: userId, email: `${userId}@example.test`, passwordHash: null });
+    await repository.createSession({ userId, sessionTokenHash: tokenHash, expiresAt: new Date(now + 60000) });
+    await prisma.session.update({ where: { sessionTokenHash: tokenHash }, data: { createdAt: new Date(now - 25 * 60 * 60 * 1000), lastActivityAt: new Date(now - 2 * 60 * 1000) } });
+    assert.ok(await validateSession(repository, token));
+    const touched = await prisma.session.findUnique({ where: { sessionTokenHash: tokenHash } });
+    assert.ok(touched.lastActivityAt.getTime() >= now);
+    const cutoff = new Date(now - 24 * 60 * 60 * 1000);
+    await repository.touchSession(tokenHash, { now: new Date(now - 60000), idleCutoff: cutoff });
+    assert.equal((await prisma.session.findUnique({ where: { sessionTokenHash: tokenHash } })).lastActivityAt.getTime(), touched.lastActivityAt.getTime());
+    await prisma.session.update({ where: { sessionTokenHash: tokenHash }, data: { lastActivityAt: new Date(now - 25 * 60 * 60 * 1000) } });
+    assert.equal(await validateSession(repository, token), null);
+    await prisma.session.update({ where: { sessionTokenHash: tokenHash }, data: { lastActivityAt: new Date(), expiresAt: new Date(now - 1000) } });
+    assert.equal(await validateSession(repository, token), null);
+  } finally {
+    await prisma.user.deleteMany({ where: { id: userId } });
+    await disconnectPrisma();
+  }
 });
 
 async function withAuthServer(repository, run, { rateLimitStore, emailService } = {}) {
@@ -220,12 +250,13 @@ test('Authentication: End-to-end signup, signin, verify email, reset password an
 
       // 8. Reset Password
       const newPassword = 'BrandNewPassword456!';
-      const resetRes = await fetch(`${base}/auth/reset-password`, {
+      const resetRequest = () => fetch(`${base}/auth/reset-password`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ token: resetToken, password: newPassword }),
       });
-      assert.equal(resetRes.status, 200);
+      const resets = await Promise.all([resetRequest(), resetRequest()]);
+      assert.deepEqual(resets.map((response) => response.status).sort(), [200, 400]);
 
       // Previous session must be revoked after password reset
       const postResetSessionCheck = await fetch(`${base}/protected`, {
@@ -255,6 +286,157 @@ test('Authentication: End-to-end signup, signin, verify email, reset password an
     if (createdUserId) {
       await prisma.user.delete({ where: { id: createdUserId } }).catch(() => {});
     }
+    await disconnectPrisma();
+  }
+});
+
+test('password reset rolls back token and password if session revocation fails', async (t) => {
+  if (!requireTestDatabase(t)) return;
+  const prisma = getPrismaClient();
+  const userId = randomUUID();
+  const email = `${userId}@example.test`;
+  const tokenHash = hashToken(randomUUID());
+  const repository = createRepositories(prisma);
+  try {
+    await repository.createUser({ id: userId, email, passwordHash: 'old-hash' });
+    await repository.createPasswordResetToken({ tokenHash, email, expiresAt: new Date(Date.now() + 60000) });
+    await repository.createSession({ id: randomUUID(), userId, sessionTokenHash: hashToken(randomUUID()), expiresAt: new Date(Date.now() + 60000) });
+    const injected = {
+      simulationRun: prisma.simulationRun,
+      $transaction: (callback) => prisma.$transaction((tx) => callback(new Proxy(tx, {
+        get(target, key, receiver) {
+          if (key === 'session') return new Proxy(target.session, {
+            get(session, method, sessionReceiver) {
+              if (method === 'updateMany') return async () => { throw new Error('injected failure'); };
+              return Reflect.get(session, method, sessionReceiver);
+            },
+          });
+          return Reflect.get(target, key, receiver);
+        },
+      }))),
+    };
+    await assert.rejects(createRepositories(injected).resetPasswordWithToken(tokenHash, 'new-hash'));
+    assert.ok(await prisma.passwordResetToken.findUnique({ where: { tokenHash } }));
+    assert.equal((await prisma.user.findUnique({ where: { id: userId } })).passwordHash, 'old-hash');
+    assert.equal((await prisma.session.findFirst({ where: { userId } })).revokedAt, null);
+  } finally {
+    await prisma.passwordResetToken.deleteMany({ where: { tokenHash } });
+    await prisma.user.deleteMany({ where: { id: userId } });
+    await disconnectPrisma();
+  }
+});
+
+test('password sign-in session creation cannot cross a completed password reset', async (t) => {
+  if (!requireTestDatabase(t)) return;
+  const prisma = getPrismaClient();
+  const repository = createRepositories(prisma);
+  const userId = randomUUID();
+  const email = `${userId}@example.test`;
+  const oldHash = 'verified-old-password-hash';
+  const newHash = 'new-password-hash';
+  const earlierTokenHash = hashToken(randomUUID());
+  const staleTokenHash = hashToken(randomUUID());
+  const freshTokenHash = hashToken(randomUUID());
+  const resetTokenHash = hashToken(randomUUID());
+  const expiresAt = new Date(Date.now() + 60_000);
+  try {
+    await repository.createUser({ id: userId, email, passwordHash: oldHash });
+    await repository.createPasswordResetToken({ tokenHash: resetTokenHash, email, expiresAt });
+    assert.ok(await repository.createSession({ userId, sessionTokenHash: earlierTokenHash, expiresAt, expectedPasswordHash: oldHash }));
+    assert.equal(await repository.resetPasswordWithToken(resetTokenHash, newHash), true);
+    assert.equal((await prisma.session.findUnique({ where: { sessionTokenHash: earlierTokenHash } })).revokedAt !== null, true);
+
+    // The password was verified before reset, but its session is attempted after.
+    assert.equal(await repository.createSession({ userId, sessionTokenHash: staleTokenHash, expiresAt, expectedPasswordHash: oldHash }), false);
+    assert.equal(await prisma.session.findUnique({ where: { sessionTokenHash: staleTokenHash } }), null);
+    assert.ok(await repository.createSession({ userId, sessionTokenHash: freshTokenHash, expiresAt, expectedPasswordHash: newHash }));
+  } finally {
+    await prisma.passwordResetToken.deleteMany({ where: { email } });
+    await prisma.user.deleteMany({ where: { id: userId } });
+    await disconnectPrisma();
+  }
+});
+
+test('a delayed password sign-in returns 401 when reset wins the race', async (t) => {
+  if (!requireTestDatabase(t)) return;
+  const prisma = getPrismaClient();
+  const repository = createRepositories(prisma);
+  const userId = randomUUID();
+  const email = `${userId}@example.test`;
+  const oldPassword = 'OldPassword123!';
+  const resetTokenHash = hashToken(randomUUID());
+  let reachedSessionCreation;
+  let continueSessionCreation;
+  const atSessionCreation = new Promise((resolve) => { reachedSessionCreation = resolve; });
+  const afterReset = new Promise((resolve) => { continueSessionCreation = resolve; });
+  const delayedRepository = {
+    ...repository,
+    async createSession(options) {
+      if (options.expectedPasswordHash !== undefined) {
+        reachedSessionCreation();
+        await afterReset;
+      }
+      return repository.createSession(options);
+    },
+  };
+  try {
+    await repository.createUser({ id: userId, email, passwordHash: await hashPassword(oldPassword) });
+    await repository.createPasswordResetToken({ tokenHash: resetTokenHash, email, expiresAt: new Date(Date.now() + 60_000) });
+    await withAuthServer(delayedRepository, async (base) => {
+      const signIn = fetch(`${base}/auth/signin`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ email, password: oldPassword }),
+      });
+      await atSessionCreation;
+      assert.equal(await repository.resetPasswordWithToken(resetTokenHash, await hashPassword('NewPassword123!')), true);
+      continueSessionCreation();
+      const response = await signIn;
+      assert.equal(response.status, 401);
+      assert.equal((await response.json()).error.code, 'INVALID_CREDENTIALS');
+      assert.equal(await prisma.session.count({ where: { userId } }), 0);
+    });
+  } finally {
+    continueSessionCreation();
+    await prisma.passwordResetToken.deleteMany({ where: { email } });
+    await prisma.user.deleteMany({ where: { id: userId } });
+    await disconnectPrisma();
+  }
+});
+
+test('session rotation rolls back its new session when old-session revocation fails', async (t) => {
+  if (!requireTestDatabase(t)) return;
+  const prisma = getPrismaClient();
+  const repository = createRepositories(prisma);
+  const userId = randomUUID();
+  const previousSessionTokenHash = hashToken(randomUUID());
+  const nextSessionTokenHash = hashToken(randomUUID());
+  const expiresAt = new Date(Date.now() + 60_000);
+  try {
+    await repository.createUser({ id: userId, email: `${userId}@example.test`, passwordHash: null });
+    await repository.createSession({ userId, sessionTokenHash: previousSessionTokenHash, expiresAt });
+    const injected = {
+      simulationRun: prisma.simulationRun,
+      $transaction: (callback) => prisma.$transaction((tx) => callback(new Proxy(tx, {
+        get(target, key, receiver) {
+          if (key === 'session') return new Proxy(target.session, {
+            get(session, method, sessionReceiver) {
+              if (method === 'updateMany') return async () => { throw new Error('injected failure'); };
+              return Reflect.get(session, method, sessionReceiver);
+            },
+          });
+          return Reflect.get(target, key, receiver);
+        },
+      }))),
+    };
+    await assert.rejects(createRepositories(injected).createSession({
+      userId, sessionTokenHash: nextSessionTokenHash, previousSessionTokenHash, expiresAt,
+    }));
+    assert.equal(await prisma.session.findUnique({ where: { sessionTokenHash: nextSessionTokenHash } }), null);
+    assert.equal((await prisma.session.findUnique({ where: { sessionTokenHash: previousSessionTokenHash } })).revokedAt, null);
+    await repository.createSession({ userId, sessionTokenHash: nextSessionTokenHash, previousSessionTokenHash, expiresAt });
+    assert.ok((await prisma.session.findUnique({ where: { sessionTokenHash: previousSessionTokenHash } })).revokedAt);
+  } finally {
+    await prisma.user.deleteMany({ where: { id: userId } });
     await disconnectPrisma();
   }
 });

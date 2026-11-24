@@ -1,5 +1,6 @@
 import { createLimiter } from './limiters/index.js';
 import { VirtualClock } from './clock.js';
+import { TRACE_LIMITS } from './trace-generation.js';
 
 /**
  * Simulates a client workload with and without the recommended client policy pacing
@@ -11,12 +12,33 @@ export function simulatePolicy({
   policy = {},
   workload = { count: 30, arrivalPattern: 'burst_then_steady' },
 } = {}) {
+  if (!workload || typeof workload !== 'object' || Array.isArray(workload)) {
+    throw new TypeError('workload must be an object');
+  }
+  if (!policy || typeof policy !== 'object' || Array.isArray(policy)) {
+    throw new TypeError('policy must be an object');
+  }
+  const unsupportedWorkloadKeys = Object.keys(workload).filter((key) => !['count', 'arrivalPattern'].includes(key));
+  if (unsupportedWorkloadKeys.length > 0) {
+    throw new TypeError(`workload contains unsupported field(s): ${unsupportedWorkloadKeys.join(', ')}`);
+  }
+  if (workload.arrivalPattern !== undefined && workload.arrivalPattern !== 'burst_then_steady') {
+    throw new RangeError('workload.arrivalPattern must be burst_then_steady');
+  }
+  const requestCount = workload.count === undefined ? 20 : workload.count;
+  if (!Number.isSafeInteger(requestCount) || requestCount < 1 || requestCount > 100) {
+    throw new RangeError('workload.count must be an integer from 1 through 100');
+  }
+  const suggestedIntervalMs = policy.suggestedIntervalMs === undefined ? 100 : policy.suggestedIntervalMs?.value;
+  if (!Number.isFinite(suggestedIntervalMs) || suggestedIntervalMs <= 0) {
+    throw new RangeError('policy.suggestedIntervalMs.value must be a positive finite number');
+  }
+  if (requestCount * suggestedIntervalMs > TRACE_LIMITS.maxDurationMs) {
+    throw new RangeError(`Policy simulation duration cannot exceed ${TRACE_LIMITS.maxDurationMs} milliseconds`);
+  }
   const clock = new VirtualClock();
   const limiterNaive = createLimiter(model, parameters);
   const limiterPaced = createLimiter(model, parameters);
-
-  const requestCount = Math.min(100, Math.max(5, workload.count ?? 20));
-  const suggestedIntervalMs = policy.suggestedIntervalMs?.value ?? 100;
 
   // 1. Naive Unpaced Run: e.g. bursts arrive quickly with small 10ms jitter
   const naiveTimestamps = [];
@@ -84,8 +106,9 @@ export function simulatePolicy({
       durationMs: pacedTimestamps.at(-1) ?? 0,
     },
     improvement: {
-      rejectionsAvoided: Math.max(0, naiveRejected - pacedRejected),
-      rejectionRateReduction: Math.max(0, naiveRejectionRate - pacedRejectionRate),
+      rejectionsAvoided: naiveRejected - pacedRejected,
+      rejectionRateReduction: naiveRejectionRate - pacedRejectionRate,
+      isRegression: pacedRejected > naiveRejected,
     },
     note: 'Results are simulated based on discrete-event virtual time and the inferred candidate model; actual provider behavior may vary.',
   };

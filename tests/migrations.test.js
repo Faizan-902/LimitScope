@@ -6,13 +6,33 @@ import { runMigrations } from '../src/db/migrate.js';
 test('readiness requires every authoritative Prisma migration, including auth/platform', () => {
   assert.deepEqual(
     [...REQUIRED_PRISMA_MIGRATIONS],
-    ['001_create_run_records', '002_api_observations', '003_auth_and_platform'],
+    ['001_create_run_records', '002_api_observations', '003_auth_and_platform', '004_analysis_ownership', '005_session_activity', '006_lease_ownership'],
   );
   assert.doesNotThrow(() => assertRequiredMigrations([
     { migration_name: '001_create_run_records', finished_at: new Date(), rolled_back_at: null },
     { migration_name: '002_api_observations', finished_at: new Date(), rolled_back_at: null },
     { migration_name: '003_auth_and_platform', finished_at: new Date(), rolled_back_at: null },
+    { migration_name: '004_analysis_ownership', finished_at: new Date(), rolled_back_at: null },
+    { migration_name: '005_session_activity', finished_at: new Date(), rolled_back_at: null },
+    { migration_name: '006_lease_ownership', finished_at: new Date(), rolled_back_at: null },
   ]));
+  assert.throws(
+    () => assertRequiredMigrations([
+      { migration_name: '001_create_run_records', finished_at: new Date(), rolled_back_at: null },
+      { migration_name: '002_api_observations', finished_at: new Date(), rolled_back_at: null },
+      { migration_name: '003_auth_and_platform', finished_at: new Date(), rolled_back_at: null },
+      { migration_name: '004_analysis_ownership', finished_at: new Date(), rolled_back_at: null },
+    ]),
+    /005_session_activity/,
+  );
+  assert.throws(
+    () => assertRequiredMigrations([
+      { migration_name: '001_create_run_records', finished_at: new Date(), rolled_back_at: null },
+      { migration_name: '002_api_observations', finished_at: new Date(), rolled_back_at: null },
+      { migration_name: '003_auth_and_platform', finished_at: new Date(), rolled_back_at: null },
+    ]),
+    /004_analysis_ownership/,
+  );
   assert.throws(
     () => assertRequiredMigrations([
       { migration_name: '001_create_run_records', finished_at: new Date(), rolled_back_at: null },

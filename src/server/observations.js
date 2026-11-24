@@ -1,33 +1,53 @@
 import { RequestValidationError } from './errors.js';
+import { TRACE_LIMITS } from '../simulation/trace-generation.js';
 
 export const IMPORT_LIMITS = Object.freeze({ maxBytes: 256 * 1024, maxRecords: 2000 });
 const HEADER_ALLOWLIST = new Set(['ratelimit-limit', 'ratelimit-remaining', 'ratelimit-reset', 'retry-after', 'x-ratelimit-limit', 'x-ratelimit-remaining', 'x-ratelimit-reset']);
 const CREDENTIAL_LIKE_TEXT = /\b(?:Bearer\s+[A-Za-z0-9._~+/-]+=*|(?:authorization|cookie|set-cookie|api[_-]?key|access[_-]?token)\s*[:=]\s*\S+)/i;
+const MAX_ABSOLUTE_TIMESTAMP_MS = 8_640_000_000_000_000; // JavaScript Date range
 
 function csvRows(text) {
+  const sanitized = text.startsWith('\uFEFF') ? text.slice(1) : text;
   const rows = [];
-  let row = [], cell = '', quoted = false;
-  for (let i = 0; i < text.length; i += 1) {
-    const char = text[i];
-    if (char === '"' && quoted && text[i + 1] === '"') { cell += '"'; i += 1; }
-    else if (char === '"') quoted = !quoted;
-    else if (char === ',' && !quoted) { row.push(cell); cell = ''; }
-    else if ((char === '\n' || char === '\r') && !quoted) {
-      if (char === '\r' && text[i + 1] === '\n') i += 1;
-      row.push(cell); if (row.some((value) => value !== '')) rows.push(row); row = []; cell = '';
-    } else cell += char;
+  let row = [], cell = '', quoted = false, closedQuote = false;
+  for (let i = 0; i < sanitized.length; i += 1) {
+    const char = sanitized[i];
+    if (quoted) {
+      if (char === '"' && sanitized[i + 1] === '"') { cell += '"'; i += 1; }
+      else if (char === '"') { quoted = false; closedQuote = true; }
+      else cell += char;
+    } else if (char === '"') {
+      if (cell || closedQuote) throw new RequestValidationError('CSV contains an invalid quotation');
+      quoted = true;
+    } else if (char === ',') { row.push(cell); cell = ''; closedQuote = false; }
+    else if (char === '\n' || char === '\r') {
+      if (char === '\r' && sanitized[i + 1] === '\n') i += 1;
+      row.push(cell); if (row.some((value) => value !== '')) rows.push(row); row = []; cell = ''; closedQuote = false;
+    } else {
+      if (closedQuote) throw new RequestValidationError('CSV contains an invalid quotation');
+      cell += char;
+    }
   }
   if (quoted) throw new RequestValidationError('CSV contains an unterminated quoted field');
   row.push(cell); if (row.some((value) => value !== '')) rows.push(row);
   if (!rows.length) throw new RequestValidationError('Import contains no records');
   const headers = rows.shift().map((header) => header.trim());
   if (new Set(headers).size !== headers.length || headers.some((header) => !header)) throw new RequestValidationError('CSV headers must be non-empty and unique');
-  return rows.map((values) => Object.fromEntries(headers.map((header, index) => [header, values[index] ?? ''])));
+  return rows.map((values, rowIndex) => {
+    if (values.length > headers.length) {
+      throw new RequestValidationError(`CSV row ${rowIndex + 2} has more fields than headers`);
+    }
+    return Object.fromEntries(headers.map((header, index) => [header, values[index] ?? '']));
+  });
 }
 
 function timestamp(value) {
-  if (typeof value === 'number' && Number.isFinite(value)) return value;
-  if (typeof value !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(value)) throw new RequestValidationError('Timestamps must be numeric milliseconds or ISO 8601 with an explicit timezone');
+  if (typeof value === 'number' && Number.isFinite(value) && Math.abs(value) <= MAX_ABSOLUTE_TIMESTAMP_MS) return value;
+  if (typeof value === 'string' && /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(value.trim())) {
+    const numeric = Number(value.trim());
+    if (Number.isFinite(numeric) && Math.abs(numeric) <= MAX_ABSOLUTE_TIMESTAMP_MS) return numeric;
+  }
+  if (typeof value !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(value)) throw new RequestValidationError('Timestamps must be representable numeric milliseconds or ISO 8601 with an explicit timezone');
   const parsed = Date.parse(value);
   if (!Number.isFinite(parsed)) throw new RequestValidationError('Timestamp is invalid');
   return parsed;
@@ -56,7 +76,15 @@ export function normalizeImport(input, { format, mapping = {}, statusMapping = {
     const time = timestamp(get('timestamp', undefined));
     const explicit = get('accepted', undefined);
     const statusRaw = get('status', undefined);
-    const status = statusRaw === undefined || statusRaw === '' ? null : Number(statusRaw);
+    const statusText = typeof statusRaw === 'string' ? statusRaw.trim() : statusRaw;
+    let status = null;
+    if (statusText !== undefined && statusText !== '') {
+      if (!(typeof statusText === 'number' && Number.isInteger(statusText) && statusText >= 100 && statusText <= 599)
+        && !(typeof statusText === 'string' && /^[1-5]\d\d$/.test(statusText))) {
+        throw new RequestValidationError(`Record ${index + 1} has an invalid HTTP status`);
+      }
+      status = Number(statusText);
+    }
     let accepted;
     if (explicit === true || explicit === 'true' || explicit === 'accepted') accepted = true;
     else if (explicit === false || explicit === 'false' || explicit === 'rejected') accepted = false;
@@ -73,8 +101,11 @@ export function normalizeImport(input, { format, mapping = {}, statusMapping = {
   });
   normalized.sort((a, b) => a.time - b.time || a.sourceIndex - b.sourceIndex);
   const origin = normalized[0].time;
+  const durationMs = normalized.at(-1).time - origin;
+  if (!Number.isFinite(durationMs) || durationMs > TRACE_LIMITS.maxDurationMs) {
+    throw new RequestValidationError(`Import duration cannot exceed ${TRACE_LIMITS.maxDurationMs} milliseconds`);
+  }
   const observations = normalized.map((item, index) => ({ requestId: `request-${String(index + 1).padStart(6, '0')}`, timestampMs: item.time - origin, accepted: item.accepted }));
-  const durationMs = observations.at(-1).timestampMs;
   return {
     trace: { schemaVersion: 1, metadata: { requestCount: observations.length, durationMs, seed: null, workload: { type: 'sequential', interArrivalMs: observations.slice(1).map((item, index) => item.timestampMs - observations[index].timestampMs) }, noise: { enabled: false, rate: 0, seed: null, alteredObservations: 0 } }, observations },
     records: normalized.map(({ time: _time, sourceIndex: _index, ...item }, index) => ({ ...item, timestampMs: observations[index].timestampMs })),

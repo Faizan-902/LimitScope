@@ -29,7 +29,8 @@ export class ReferenceSlidingCounter extends ReferenceLimiter {
     }
 
     const elapsed = timestampMs - (this.epoch * windowMs);
-    const estimate = this.current + (this.previous * (1 - (elapsed / windowMs)));
+    const previousWeight = Math.max(0, Math.min(1, 1 - (elapsed / windowMs)));
+    const estimate = this.current + (this.previous * previousWeight);
     const accepted = estimate + 1 <= this.parameters.limit;
     if (accepted) this.current += 1;
 

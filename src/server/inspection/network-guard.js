@@ -22,6 +22,11 @@ function isPrivateOrReservedIPv4(ip) {
   if (b0 === 172 && b1 >= 16 && b1 <= 31) return true;
   // 192.168.0.0/16 (private)
   if (b0 === 192 && b1 === 168) return true;
+  // IANA special-purpose protocol, documentation, and deprecated relay space.
+  if (b0 === 192 && b1 === 0 && (parts[2] === 0 || parts[2] === 2)) return true;
+  if (b0 === 192 && b1 === 88 && parts[2] === 99) return true;
+  if (b0 === 198 && ((b1 === 18 || b1 === 19) || (b1 === 51 && parts[2] === 100))) return true;
+  if (b0 === 203 && b1 === 0 && parts[2] === 113) return true;
   // 100.64.0.0/10 (carrier-grade NAT)
   if (b0 === 100 && b1 >= 64 && b1 <= 127) return true;
   // 224.0.0.0/4 (multicast)
@@ -33,7 +38,7 @@ function isPrivateOrReservedIPv4(ip) {
 
 // IPv6 private/reserved ranges
 function isPrivateOrReservedIPv6(ip) {
-  const normalized = ip.toLowerCase();
+  const normalized = new URL(`http://[${ip}]/`).hostname.slice(1, -1);
   // Loopback ::1
   if (normalized === '::1' || normalized === '0:0:0:0:0:0:0:1') return true;
   // Unspecified ::
@@ -44,13 +49,23 @@ function isPrivateOrReservedIPv6(ip) {
     if (isIP(ipv4Part) === 4) {
       return isPrivateOrReservedIPv4(ipv4Part);
     }
+    const mapped = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(ipv4Part);
+    if (mapped) {
+      const high = Number.parseInt(mapped[1], 16);
+      const low = Number.parseInt(mapped[2], 16);
+      return isPrivateOrReservedIPv4(`${high >> 8}.${high & 255}.${low >> 8}.${low & 255}`);
+    }
+    return true;
   }
-  // Link-local fe80::/10
-  if (/^fe[89ab]/i.test(normalized)) return true;
-  // Unique local fc00::/7 (fc00:: - fdff::)
-  if (/^f[cd]/i.test(normalized)) return true;
-  // Multicast ff00::/8
-  if (/^ff/i.test(normalized)) return true;
+  const [first, second = '0'] = normalized.split(':');
+  const firstGroup = Number.parseInt(first, 16);
+  const secondGroup = Number.parseInt(second || '0', 16);
+  // Restrict active inspection to the IPv6 global-unicast allocation.
+  if (firstGroup < 0x2000 || firstGroup > 0x3fff) return true;
+  // Documentation and transition prefixes are unsafe as direct targets.
+  if (firstGroup === 0x2001 && (secondGroup === 0xdb8 || secondGroup === 0)) return true;
+  if (firstGroup === 0x2002) return true;
+  if (firstGroup === 0x3fff && secondGroup <= 0x0fff) return true;
   return false;
 }
 
@@ -90,7 +105,10 @@ export function validateTargetUrl(rawUrl) {
   }
 
   // Reject localhost hostname strings directly
-  const hostname = parsed.hostname.toLowerCase();
+  const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (isIP(hostname) && isDisallowedIp(hostname)) {
+    throw new ApiError(403, 'SSRF_BLOCKED_IP', 'Requests to local or reserved IP addresses are prohibited');
+  }
   if (hostname === 'localhost' || hostname.endsWith('.localhost') || hostname.endsWith('.local') || hostname.endsWith('.internal')) {
     throw new ApiError(403, 'SSRF_BLOCKED_HOST', 'Requests to local or internal hostnames are prohibited');
   }
@@ -101,6 +119,7 @@ export function validateTargetUrl(rawUrl) {
     hostname,
     port,
     pathname: parsed.pathname,
+    search: parsed.search,
     origin: parsed.origin,
   };
 }
@@ -140,46 +159,74 @@ export async function resolveAndValidateHost(hostname) {
  * Make a secured HTTP request preventing SSRF and DNS rebinding.
  * The request pins the pre-validated IP address while preserving TLS SNI and cert checks.
  */
-export async function secureFetch(targetUrl, { method = 'GET', timeoutMs = 5000, maxBytes = 128 * 1024 } = {}) {
-  const { hostname, port, pathname, origin } = validateTargetUrl(targetUrl);
-  const validIps = await resolveAndValidateHost(hostname);
+export async function secureFetch(targetUrl, { method = 'GET', timeoutMs = 5000, maxBytes = 128 * 1024 } = {}, { resolveHost = resolveAndValidateHost, requestImpl = https.request } = {}) {
+  const { hostname, port, pathname, search, origin } = validateTargetUrl(targetUrl);
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 30_000) throw new ApiError(400, 'INVALID_TIMEOUT', 'timeoutMs must be between 1 and 30000');
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > 1024 * 1024) throw new ApiError(400, 'INVALID_MAX_BYTES', 'maxBytes must be between 1 and 1048576');
+  const startTime = Date.now();
+  const timeoutError = () => new ApiError(504, 'GATEWAY_TIMEOUT', `Inspection request timed out after ${timeoutMs}ms`);
+  let dnsTimer;
+  let validIps;
+  try {
+    validIps = await Promise.race([
+      Promise.resolve().then(() => resolveHost(hostname)),
+      new Promise((_, reject) => { dnsTimer = setTimeout(() => reject(timeoutError()), timeoutMs); }),
+    ]);
+  } finally {
+    clearTimeout(dnsTimer);
+  }
+  const remainingMs = timeoutMs - (Date.now() - startTime);
+  if (remainingMs <= 0) throw timeoutError();
   const pinnedIp = validIps[0];
+  const authorityHost = isIP(hostname) === 6 ? `[${hostname}]` : hostname;
 
   return new Promise((resolve, reject) => {
-    let resolved = false;
+    let settled = false;
     let timer = null;
+    const fail = (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(error);
+    };
 
     const reqOptions = {
       host: pinnedIp, // connect directly to validated IP
       port,
-      path: pathname,
+      path: `${pathname}${search}`,
       method: method.toUpperCase(),
       servername: hostname, // preserve TLS SNI and certificate verification
       headers: {
-        Host: hostname,
+        Host: port === 443 ? authorityHost : `${authorityHost}:${port}`,
         'User-Agent': 'LimitScope-Inspector/1.0 (Authorized Rate-Limit Investigation)',
         Accept: '*/*',
       },
       rejectUnauthorized: true,
     };
 
-    const startTime = Date.now();
-    const req = https.request(reqOptions, (res) => {
+    const req = requestImpl(reqOptions, (res) => {
       let bytesRead = 0;
       const chunks = [];
 
+      res.on('error', (error) => fail(new ApiError(502, 'RESPONSE_FAILED', `Outbound inspection response failed: ${error.message}`)));
+      res.on('aborted', () => fail(new ApiError(502, 'RESPONSE_ABORTED', 'Outbound inspection response was interrupted')));
+      res.on('close', () => fail(new ApiError(502, 'RESPONSE_CLOSED', 'Outbound inspection response closed before completion')));
+
       res.on('data', (chunk) => {
+        if (settled) return;
         bytesRead += chunk.length;
         if (bytesRead > maxBytes) {
-          req.destroy(new ApiError(413, 'RESPONSE_TOO_LARGE', `Response exceeded maximum size of ${maxBytes} bytes`));
+          const error = new ApiError(413, 'RESPONSE_TOO_LARGE', `Response exceeded maximum size of ${maxBytes} bytes`);
+          fail(error);
+          req.destroy(error);
         } else {
           chunks.push(chunk);
         }
       });
 
       res.on('end', () => {
-        if (resolved) return;
-        resolved = true;
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
         const durationMs = Date.now() - startTime;
         resolve({
@@ -193,17 +240,15 @@ export async function secureFetch(targetUrl, { method = 'GET', timeoutMs = 5000,
     });
 
     req.on('error', (err) => {
-      if (resolved) return;
-      resolved = true;
-      clearTimeout(timer);
-      reject(new ApiError(502, 'REQUEST_FAILED', `Outbound inspection request failed: ${err.message}`));
+      fail(err instanceof ApiError ? err : new ApiError(502, 'REQUEST_FAILED', `Outbound inspection request failed: ${err.message}`));
     });
+    req.on('close', () => fail(new ApiError(502, 'REQUEST_CLOSED', 'Outbound inspection request closed before completion')));
 
     timer = setTimeout(() => {
-      if (resolved) return;
-      resolved = true;
-      req.destroy(new ApiError(504, 'GATEWAY_TIMEOUT', `Inspection request timed out after ${timeoutMs}ms`));
-    }, timeoutMs);
+      const error = timeoutError();
+      fail(error);
+      req.destroy(error);
+    }, remainingMs);
 
     req.end();
   });

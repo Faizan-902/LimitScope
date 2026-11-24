@@ -1,6 +1,8 @@
 import express from 'express';
 import helmet from 'helmet';
 import cookieParser from 'cookie-parser';
+import { randomUUID } from 'node:crypto';
+import { performance } from 'node:perf_hooks';
 import { CLIENT_BUILD_DIRECTORY } from './config.js';
 import { DatabaseCapacityError, DatabaseOperationError } from '../db/errors.js';
 import { API_LIMITS } from './validation.js';
@@ -10,6 +12,17 @@ import { createOriginGuard, createRequestGuards } from './security.js';
 import { createAuthMiddleware } from './auth/middleware.js';
 import { createEmailService } from './auth/email.js';
 import { createMemoryRateLimitStore, createSharedRateLimitStore } from './auth/rate-limit-store.js';
+
+function defaultLogEvent(event) {
+  process.stdout.write(`${JSON.stringify({ timestamp: new Date().toISOString(), entryPoint: 'http', ...event })}\n`);
+}
+
+function routeName(request) {
+  const path = request.route?.path;
+  if (typeof path !== 'string') return 'unmatched';
+  const base = request.baseUrl || (request.originalUrl?.startsWith('/api/v1/') ? '/api/v1' : '');
+  return `${base}${path}`;
+}
 
 export function createApp({
   repository,
@@ -24,6 +37,7 @@ export function createApp({
   clientBuildDirectory = CLIENT_BUILD_DIRECTORY,
   trustProxy = false,
   accessMode = 'local-only',
+  logEvent = defaultLogEvent,
 } = {}) {
   const app = express();
   app.disable('x-powered-by');
@@ -32,13 +46,35 @@ export function createApp({
   } else {
     app.disable('trust proxy');
   }
+  app.use((request, response, next) => {
+    const requestId = randomUUID();
+    const started = performance.now();
+    request.id = requestId;
+    response.setHeader('X-Request-Id', requestId);
+    let logged = false;
+    const record = (aborted) => {
+      if (logged) return;
+      logged = true;
+      logEvent({
+        event: 'http_request', requestId, method: request.method,
+        route: routeName(request), status: aborted ? 499 : response.statusCode,
+        durationMs: Math.max(0, Math.round(performance.now() - started)),
+      });
+    };
+    response.on('finish', () => record(false));
+    response.on('close', () => record(!response.writableFinished));
+    next();
+  });
   app.use(helmet());
   app.use(cookieParser());
   app.use((_request, response, next) => {
     response.set('Cache-Control', 'no-store');
     next();
   });
-  const guards = createRequestGuards(requestGuardOptions);
+  const guards = createRequestGuards({
+    ...requestGuardOptions,
+    ...(accessMode === 'hosted' ? { rateLimitStore: createSharedRateLimitStore({ repository, scopeType: 'api_rate_limit' }) } : {}),
+  });
   const resolvedEmailService = emailService ?? createEmailService({
     publicOrigin: publicOrigin ?? frontendOrigin ?? 'http://127.0.0.1:5173',
     emailConfig,
@@ -53,11 +89,12 @@ export function createApp({
     : null;
 
   const handleHealth = (_request, response) => response.json({ status: 'ok' });
-  const handleReady = async (_request, response) => {
+  const handleReady = async (request, response) => {
     try {
       if (repository) await repository.checkReady();
       response.json({ status: 'ready' });
     } catch {
+      logEvent({ event: 'readiness_failure', requestId: request.id, code: 'DATABASE_UNAVAILABLE' });
       response.status(503).json({ status: 'unavailable' });
     }
   };
@@ -74,13 +111,13 @@ export function createApp({
     return (request.is('application/json') ? jsonParser : boundedRawParser)(request, response, next);
   });
   app.use('/api/v1', createOriginGuard(allowedOrigins));
+  app.use('/api/v1', guards.generalMiddleware);
   if (authMiddleware) {
     app.use('/api/v1', authMiddleware.authenticate);
     // Must run after authenticate: the check only applies to requests that
     // present a session cookie, and OAuth callbacks are GET requests.
     app.use('/api/v1', authMiddleware.verifyCsrf);
   }
-  app.use('/api/v1', guards.generalMiddleware);
   app.use('/api/v1', guards.expensiveMiddleware);
   app.use('/api/v1', (request, _response, next) => {
     if (request.method !== 'POST') return next();
@@ -114,12 +151,13 @@ export function createApp({
     });
   }
   app.use((_request, _response, next) => next(new ApiError(404, 'NOT_FOUND', 'Route not found')));
-  app.use((error, _request, response, next) => {
+  app.use((error, request, response, next) => {
     if (response.headersSent) return next(error);
     if (error instanceof ApiError) {
       return response.status(error.status).json({ error: { code: error.code, message: error.message } });
     }
     if (error instanceof DatabaseOperationError) {
+      logEvent({ event: 'request_failure', requestId: request.id, route: routeName(request), code: 'DATABASE_UNAVAILABLE' });
       return response.status(503).json({ error: { code: 'DATABASE_UNAVAILABLE', message: 'The database is unavailable or not ready to serve this request' } });
     }
     if (error instanceof DatabaseCapacityError) {
@@ -134,7 +172,7 @@ export function createApp({
     if (error?.type === 'encoding.unsupported' || error?.type === 'charset.unsupported') {
       return response.status(415).json({ error: { code: 'UNSUPPORTED_MEDIA', message: 'Unsupported request encoding or character set' } });
     }
-    process.stderr.write('Unexpected request failure; internal details withheld\n');
+    logEvent({ event: 'request_failure', requestId: request.id, route: routeName(request), code: 'INTERNAL_ERROR', errorType: error instanceof Error ? error.constructor.name : typeof error });
     return response.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'An unexpected error occurred' } });
   });
   return app;

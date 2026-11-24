@@ -32,7 +32,7 @@ export class SlidingCounterLimiter extends BaseLimiter {
     }
 
     const elapsedInCurrentWindowMs = timestampMs - (this.windowIndex * windowMs);
-    const previousWeight = 1 - (elapsedInCurrentWindowMs / windowMs);
+    const previousWeight = Math.max(0, Math.min(1, 1 - (elapsedInCurrentWindowMs / windowMs)));
     const estimatedCount = this.currentWindowCount + (this.previousWindowCount * previousWeight);
     const accepted = estimatedCount + 1 <= this.parameters.limit;
 

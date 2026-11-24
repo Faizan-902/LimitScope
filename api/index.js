@@ -47,7 +47,20 @@ export function getApp() {
 }
 
 export default async function handler(req, res) {
-  const app = getApp();
+  let app;
+  try {
+    app = getApp();
+  } catch {
+    // Configuration failures happen before Express installs its error handler.
+    // Keep provider credentials and initialization traces out of HTTP responses.
+    process.stderr.write('LimitScope runtime initialization failed\n');
+    res.statusCode = 503;
+    res.setHeader('Content-Type', 'application/json');
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Retry-After', '30');
+    res.end(JSON.stringify({ error: { code: 'SERVICE_UNAVAILABLE', message: 'The service is temporarily unavailable. Please try again shortly.' } }));
+    return;
+  }
   const requestPath = (req.url ?? '').split('?')[0];
   const path = requestPath.length > 1 ? requestPath.replace(/\/+$/, '') : requestPath;
   const bypassReadiness = ['/health', '/api/health', '/ready', '/api/ready'].includes(path);
@@ -59,6 +72,8 @@ export default async function handler(req, res) {
       readinessPromise = null;
       res.statusCode = 503;
       res.setHeader('Content-Type', 'application/json');
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Retry-After', '30');
       res.end(JSON.stringify({ status: 'unavailable' }));
       return;
     }

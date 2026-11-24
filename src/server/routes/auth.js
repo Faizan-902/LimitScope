@@ -186,21 +186,20 @@ export function createAuthRouter({
   }
 
   // Helper to establish a session and set cookies (with session fixation defense)
-  async function establishSession(request, response, user) {
-    if (request.session && repository.revokeSession) {
-      // Session rotation must revoke by token hash, not by row id.
-      const previousToken = extractSessionToken(request);
-      if (previousToken) {
-        await repository.revokeSession(hashToken(previousToken)).catch(() => {});
-      }
-    }
+  async function establishSession(request, response, user, { expectedPasswordHash } = {}) {
+    // Session creation and old-session revocation share one transaction.
+    const previousToken = request.session ? extractSessionToken(request) : null;
     const ipAddress = resolveClientIp(request);
     const userAgent = request.get('user-agent');
-    const { plaintextToken, expiresAt } = await createNewSession(repository, {
+    const session = await createNewSession(repository, {
       userId: user.id,
       ipAddress,
       userAgent,
+      expectedPasswordHash,
+      previousSessionTokenHash: previousToken ? hashToken(previousToken) : null,
     });
+    if (!session) throw new ApiError(401, 'INVALID_CREDENTIALS', 'Invalid email or password');
+    const { plaintextToken, expiresAt } = session;
 
     const csrfToken = generateCsrfToken();
     const cookieOpts = getCookieOptions();
@@ -372,7 +371,7 @@ export function createAuthRouter({
         throw new ApiError(401, 'INVALID_CREDENTIALS', 'Invalid email or password');
       }
 
-      const sessionInfo = await establishSession(request, response, user);
+      const sessionInfo = await establishSession(request, response, user, { expectedPasswordHash: user.passwordHash });
 
       response.status(200).json({
         user: { id: user.id, email: user.email, emailVerified: user.emailVerified },
@@ -563,17 +562,11 @@ export function createAuthRouter({
         throw new ApiError(400, 'INVALID_OR_EXPIRED_TOKEN', 'Password reset token is invalid or has expired');
       }
 
-      const user = await repository.findUserByEmail(record.email);
-      if (!user) {
-        throw new ApiError(404, 'USER_NOT_FOUND', 'User associated with token not found');
-      }
-
       const newPasswordHash = await hashPassword(password);
-      await repository.updateUserPassword(user.id, newPasswordHash);
-
-      // Security: Invalidate all existing sessions on password reset
-      await repository.revokeUserSessions(user.id);
-      await repository.deletePasswordResetToken(tokenHash);
+      const consumed = await repository.resetPasswordWithToken(tokenHash, newPasswordHash);
+      if (!consumed) {
+        throw new ApiError(400, 'INVALID_OR_EXPIRED_TOKEN', 'Password reset token is invalid or has expired');
+      }
 
       response.status(200).json({
         success: true,
