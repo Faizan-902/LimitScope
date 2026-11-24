@@ -8,18 +8,27 @@ export default function HistoryPage({ profiles = [], activeProfileId, onNavigate
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
 
+  const profileId = profiles.some((profile) => profile.id === selectedId)
+    ? selectedId
+    : profiles.find((profile) => profile.id === activeProfileId)?.id ?? profiles[0]?.id ?? '';
+
   useEffect(() => {
-    if (!selectedId) return;
-    setLoading(true);
+    let cancelled = false;
+    setInspections([]);
+    setImports([]);
     setError(null);
-    api.getApiProfile(selectedId)
+    if (!profileId) { setLoading(false); return undefined; }
+    setLoading(true);
+    api.getApiProfile(profileId)
       .then((data) => {
+        if (cancelled) return;
         setInspections(data.inspections ?? []);
         setImports(data.imports ?? []);
       })
-      .catch((err) => setError(err.message))
-      .finally(() => setLoading(false));
-  }, [selectedId]);
+      .catch((err) => { if (!cancelled) setError(err.message); })
+      .finally(() => { if (!cancelled) setLoading(false); });
+    return () => { cancelled = true; };
+  }, [profileId]);
 
   return (
     <div className="workspace-view">
@@ -58,7 +67,7 @@ export default function HistoryPage({ profiles = [], activeProfileId, onNavigate
               <label htmlFor="history-profile-select">Select API Profile</label>
               <select
                 id="history-profile-select"
-                value={selectedId}
+                value={profileId}
                 onChange={(e) => setSelectedId(e.target.value)}
               >
                 {profiles.map((p) => (
@@ -68,7 +77,8 @@ export default function HistoryPage({ profiles = [], activeProfileId, onNavigate
             </div>
           </div>
 
-      <div className="history-sections-grid">
+      {loading && <p role="status">Loading profile history…</p>}
+      <div className="history-sections-grid" aria-busy={loading}>
         <div className="panel history-col">
           <h3>Inspection Snapshots ({inspections.length})</h3>
           {inspections.length === 0 ? (
@@ -89,7 +99,7 @@ export default function HistoryPage({ profiles = [], activeProfileId, onNavigate
                     <div className="timeline-body">
                       <div>Limit: <strong>{item.extractedLimits?.limit ?? 'N/A'}</strong></div>
                       <div>Remaining: <strong>{item.extractedLimits?.remaining ?? 'N/A'}</strong></div>
-                      <div>Reset In: <strong>{item.extractedLimits?.resetSeconds ? `${item.extractedLimits.resetSeconds}s` : 'N/A'}</strong></div>
+                      <div>Reset In: <strong>{item.extractedLimits?.resetSeconds != null ? `${item.extractedLimits.resetSeconds}s` : 'N/A'}</strong></div>
                       {quotaChanged && (
                         <div className="quota-change-alert">
                           ⚠️ Quota limit changed from {prev.extractedLimits?.limit} to {item.extractedLimits?.limit}

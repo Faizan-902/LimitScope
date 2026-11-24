@@ -25,6 +25,7 @@ describe('Authentication email links', () => {
 
     expect(await screen.findByRole('heading', { name: 'Verify your email' })).toBeInTheDocument();
     expect(screen.getByLabelText(/Security token/i)).toHaveValue('verify-token-123');
+    expect(window.location.search).toBe('?page=auth');
     expect(screen.getByRole('button', { name: 'Verify Email' })).toBeInTheDocument();
   });
 
@@ -34,6 +35,7 @@ describe('Authentication email links', () => {
 
     expect(await screen.findByRole('heading', { name: 'Set a new password' })).toBeInTheDocument();
     expect(screen.getByLabelText(/Security token/i)).toHaveValue('reset-token-456');
+    expect(window.location.search).toBe('?page=auth');
     expect(screen.getByRole('button', { name: 'Update Password' })).toBeInTheDocument();
   });
 });

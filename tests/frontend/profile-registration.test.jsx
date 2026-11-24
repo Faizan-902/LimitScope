@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import ApiObservationsPage from '../../src/client/src/pages/ApiObservationsPage.jsx';
@@ -111,6 +111,126 @@ describe('Profile Registration & Authentication Isolation', () => {
 
     expect(await screen.findByText('API profile registered. Its URL is descriptive metadata only.')).toBeInTheDocument();
     expect(onProfileCreated).toHaveBeenCalledWith(mockCreated);
+  });
+
+  it('invalidates edited previews and saves the exact validated import request', async () => {
+    const user = userEvent.setup();
+    const profile = { id: 'profile-1', name: 'Test API', base_url: null, created_at: new Date().toISOString() };
+    const preview = {
+      trace: { observations: [{ requestId: 'request-000001', timestampMs: 0, accepted: true }] },
+      records: [{ requestId: 'request-000001', timestampMs: 0, status: 200, accepted: true, headers: {} }],
+    };
+    let previewBody;
+    let savedBody;
+    globalThis.fetch = vi.fn(async (url, options = {}) => {
+      const path = String(url);
+      if (path === '/api/v1/api-profiles') return jsonResponse({ items: [profile] });
+      if (path === `/api/v1/api-profiles/${profile.id}`) return jsonResponse({ ...profile, imports: [] });
+      if (path.endsWith('/import-preview')) {
+        previewBody = JSON.parse(options.body);
+        return jsonResponse(preview);
+      }
+      if (path.endsWith('/imports')) {
+        savedBody = JSON.parse(options.body);
+        return jsonResponse({ id: 'import-1', profile_id: profile.id, source_format: 'csv', observation_count: 1, created_at: new Date().toISOString(), ...preview }, 201);
+      }
+      return jsonResponse({});
+    });
+    const onAnalyze = vi.fn();
+    render(<ApiObservationsPage user={{ id: 'u1' }} onAnalyze={onAnalyze} />);
+    await user.click(await screen.findByRole('button', { name: /Test API/ }));
+    const file = new File(['timestamp,status\n0,200'], 'observations.csv', { type: 'text/csv' });
+    file.text = async () => 'timestamp,status\n0,200';
+    await user.upload(screen.getByLabelText(/CSV or JSON file/), file);
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Preview and validate' })).toBeEnabled());
+    await user.click(screen.getByRole('button', { name: 'Preview and validate' }));
+    expect(await screen.findByRole('button', { name: 'Confirm import and analyze trace' })).toBeInTheDocument();
+    await user.clear(screen.getByLabelText('Accepted status codes'));
+    await user.type(screen.getByLabelText('Accepted status codes'), '200');
+    expect(screen.queryByRole('button', { name: 'Confirm import and analyze trace' })).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Preview and validate' }));
+    await user.click(await screen.findByRole('button', { name: 'Confirm import and analyze trace' }));
+    await waitFor(() => expect(onAnalyze).toHaveBeenCalledTimes(1));
+    expect(savedBody).toEqual(previewBody);
+    expect(savedBody.statusMapping.accepted).toEqual([200]);
+    expect(screen.queryByRole('button', { name: 'Confirm import and analyze trace' })).not.toBeInTheDocument();
+  });
+
+  it('ignores a preview response after switching profiles', async () => {
+    const user = userEvent.setup();
+    const profiles = [
+      { id: 'profile-1', name: 'First API', created_at: new Date().toISOString() },
+      { id: 'profile-2', name: 'Second API', created_at: new Date().toISOString() },
+    ];
+    let releasePreview;
+    const pendingPreview = new Promise((resolve) => { releasePreview = resolve; });
+    const importCall = vi.fn();
+    globalThis.fetch = vi.fn(async (url, options = {}) => {
+      const path = String(url);
+      if (path === '/api/v1/api-profiles') return jsonResponse({ items: profiles });
+      if (path === '/api/v1/api-profiles/profile-1/import-preview') return pendingPreview;
+      if (path.endsWith('/imports') && options.method === 'POST') return importCall();
+      const profile = profiles.find((item) => path === `/api/v1/api-profiles/${item.id}`);
+      if (profile) return jsonResponse({ ...profile, imports: [] });
+      return jsonResponse({});
+    });
+    render(<ApiObservationsPage user={{ id: 'u1' }} onAnalyze={vi.fn()} />);
+    await user.click(await screen.findByRole('button', { name: /First API/ }));
+    const file = new File(['timestamp,status\n0,200'], 'observations.csv', { type: 'text/csv' });
+    file.text = async () => 'timestamp,status\n0,200';
+    await user.upload(screen.getByLabelText(/CSV or JSON file/), file);
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Preview and validate' })).toBeEnabled());
+    await user.click(screen.getByRole('button', { name: 'Preview and validate' }));
+    await user.click(screen.getByRole('button', { name: /Second API/ }));
+    await act(async () => {
+      releasePreview(jsonResponse({ records: [{ requestId: 'request-000001', timestampMs: 0, accepted: true, headers: {} }], trace: { observations: [] } }));
+      await pendingPreview;
+    });
+    expect(screen.queryByRole('button', { name: 'Confirm import and analyze trace' })).not.toBeInTheDocument();
+    expect(importCall).not.toHaveBeenCalled();
+  });
+
+  it('ignores a profile list response from the previous account', async () => {
+    const oldProfile = { id: 'old-profile', name: 'Old account API', created_at: new Date().toISOString() };
+    const newProfile = { id: 'new-profile', name: 'New account API', created_at: new Date().toISOString() };
+    let releaseOld;
+    const oldList = new Promise((resolve) => { releaseOld = resolve; });
+    let lists = 0;
+    globalThis.fetch = vi.fn(async () => {
+      lists += 1;
+      return lists === 1 ? oldList : jsonResponse({ items: [newProfile] });
+    });
+    const view = render(<ApiObservationsPage user={{ id: 'old-user' }} onAnalyze={vi.fn()} />);
+    view.rerender(<ApiObservationsPage user={{ id: 'new-user' }} onAnalyze={vi.fn()} />);
+    expect(await screen.findByRole('button', { name: /New account API/ })).toBeInTheDocument();
+    await act(async () => { releaseOld(jsonResponse({ items: [oldProfile] })); await oldList; });
+    expect(screen.queryByRole('button', { name: /Old account API/ })).not.toBeInTheDocument();
+  });
+
+  it('does not show a completed registration from a previous account', async () => {
+    const user = userEvent.setup();
+    const oldProfile = { id: 'old-profile', name: 'Old account API', created_at: new Date().toISOString() };
+    let releaseRegistration;
+    const pendingRegistration = new Promise((resolve) => { releaseRegistration = resolve; });
+    const onProfileCreated = vi.fn();
+    globalThis.fetch = vi.fn(async (url, options = {}) => {
+      if (String(url) === '/api/v1/api-profiles' && options.method === 'POST') return pendingRegistration;
+      if (String(url) === '/api/v1/api-profiles') return jsonResponse({ items: [] });
+      return jsonResponse({});
+    });
+    const props = { onAnalyze: vi.fn(), onProfileCreated };
+    const view = render(<ApiObservationsPage {...props} user={{ id: 'old-user' }} />);
+    await user.type(screen.getByLabelText('API name'), oldProfile.name);
+    await user.click(screen.getByRole('button', { name: 'Register API' }));
+    view.rerender(<ApiObservationsPage {...props} user={{ id: 'new-user' }} />);
+    await act(async () => {
+      releaseRegistration(jsonResponse(oldProfile, 201));
+      await pendingRegistration;
+    });
+    expect(screen.queryByRole('button', { name: /Old account API/ })).not.toBeInTheDocument();
+    expect(screen.queryByText('API profile registered. Its URL is descriptive metadata only.')).not.toBeInTheDocument();
+    expect(screen.getByLabelText('API name')).toHaveValue('');
+    expect(onProfileCreated).not.toHaveBeenCalled();
   });
 
   it('handles session expiration (401 response from backend) with actionable sign-in guidance', async () => {

@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { useState } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -50,6 +50,17 @@ describe('LimitScope brand mark', () => {
 });
 
 describe('LimitScope dashboard', () => {
+  it('moves focus to the new workspace and labels sign-in with a top-level heading', async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    expect(await screen.findByText('API connected')).toBeInTheDocument();
+    await user.click(within(screen.getByRole('navigation', { name: 'Main navigation' })).getByRole('button', { name: 'Simulation' }));
+    expect(screen.getByRole('main')).toHaveFocus();
+    await user.click(screen.getByRole('button', { name: 'Sign In' }));
+    expect(screen.getByRole('heading', { level: 1, name: 'Welcome back' })).toBeInTheDocument();
+    expect(screen.getByRole('main')).toHaveFocus();
+  });
+
   it('renders navigation and switches to model-specific simulation fields', async () => {
     const user = userEvent.setup();
     render(<App />);
@@ -66,6 +77,7 @@ describe('LimitScope dashboard', () => {
     let resolveRequest;
     const request = new Promise((resolve) => { resolveRequest = resolve; });
     const fetchMock = fetchFor({
+      'GET /api/v1/auth/me': () => jsonResponse({ user: { id: 'u1', email: 'operator@example.test', emailVerified: true } }),
       'POST /api/v1/simulations': async () => {
         await request;
         return jsonResponse({ id: '1b5d4335-4252-48f4-9ad0-f4c5bf7206bd', createdAt: 'now', configuration: { model: 'fixed-window', parameters: { limit: 1, windowMs: 100 } }, trace });
@@ -74,6 +86,7 @@ describe('LimitScope dashboard', () => {
     globalThis.fetch = fetchMock;
     const user = userEvent.setup();
     render(<App />);
+    await screen.findAllByText('operator@example.test');
     await user.click(within(screen.getByRole('navigation', { name: 'Main navigation' })).getByRole('button', { name: 'Simulation' }));
     const submit = screen.getByRole('button', { name: 'Generate trace' });
     await user.click(submit);
@@ -86,11 +99,59 @@ describe('LimitScope dashboard', () => {
     expect(screen.getByText('1b5d4335-4252-48f4-9ad0-f4c5bf7206bd')).toBeInTheDocument();
   });
 
+  it('directs guest analysis actions to sign-in without calling private APIs', async () => {
+    const user = userEvent.setup();
+    const onShowAuth = vi.fn();
+    const fetchMock = fetchFor();
+    globalThis.fetch = fetchMock;
+    const simulation = render(<SimulationPage user={null} onShowAuth={onShowAuth} onSimulationComplete={vi.fn()} />);
+    await user.click(screen.getByRole('button', { name: 'Sign in to generate trace' }));
+    expect(onShowAuth).toHaveBeenCalledTimes(1);
+    simulation.unmount();
+    const inference = render(<InferencePage user={null} onShowAuth={onShowAuth} onInferenceComplete={vi.fn()} />);
+    await user.click(screen.getByRole('button', { name: 'Sign in to run inference' }));
+    expect(onShowAuth).toHaveBeenCalledTimes(2);
+    inference.unmount();
+    render(<ExperimentsPage user={null} onShowAuth={onShowAuth} onExperimentComplete={vi.fn()} />);
+    await user.click(screen.getByRole('button', { name: 'Sign in to select an experiment' }));
+    expect(onShowAuth).toHaveBeenCalledTimes(3);
+    expect(fetchMock.mock.calls.some(([url]) => /\/api\/v1\/(simulations|inference|experiments)$/.test(String(url)))).toBe(false);
+  });
+
+  it('clears completed and pending workspace results on sign out', async () => {
+    const user = userEvent.setup();
+    let resolvePending;
+    const pending = new Promise((resolve) => { resolvePending = resolve; });
+    let calls = 0;
+    globalThis.fetch = fetchFor({
+      'GET /api/v1/auth/me': () => jsonResponse({ user: { id: 'u1', email: 'owner@example.test', emailVerified: true } }),
+      'POST /api/v1/auth/signout': () => jsonResponse({ success: true }),
+      'POST /api/v1/simulations': async () => {
+        calls += 1;
+        if (calls === 2) await pending;
+        return jsonResponse({ id: 'private-run', createdAt: 'now', configuration: { model: 'fixed-window', parameters: { limit: 1, windowMs: 100 } }, trace });
+      },
+    });
+    render(<App />);
+    await screen.findAllByText('owner@example.test');
+    const nav = screen.getByRole('navigation', { name: 'Main navigation' });
+    await user.click(within(nav).getByRole('button', { name: 'Simulation' }));
+    await user.click(screen.getByRole('button', { name: 'Generate trace' }));
+    expect(await screen.findByText('private-run')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Generate trace' }));
+    await user.click(screen.getByTitle('Account Settings'));
+    await user.click(screen.getByRole('button', { name: 'Sign Out' }));
+    expect(await screen.findByRole('button', { name: 'Sign In' })).toBeInTheDocument();
+    await act(async () => { resolvePending(); await pending; });
+    await user.click(within(nav).getByRole('button', { name: 'Simulation' }));
+    expect(screen.queryByText('private-run')).not.toBeInTheDocument();
+  });
+
   it('validates model parameters before sending a simulation request', async () => {
     const user = userEvent.setup();
     const fetchMock = fetchFor();
     globalThis.fetch = fetchMock;
-    render(<SimulationPage onSimulationComplete={vi.fn()} onUseTrace={vi.fn()} />);
+    render(<SimulationPage user={{ id: 'u1' }} onSimulationComplete={vi.fn()} onUseTrace={vi.fn()} />);
     fireEvent.change(screen.getByLabelText('Request limit'), { target: { value: '0' } });
     await user.click(screen.getByRole('button', { name: 'Generate trace' }));
     expect(await screen.findByText('Request limit must be a valid positive whole number.')).toBeInTheDocument();
@@ -110,7 +171,7 @@ describe('LimitScope dashboard', () => {
     const traceWithHiddenData = { ...trace, groundTruth: { model: 'fixed-window' }, metadata: { ...trace.metadata, hiddenModel: 'fixed-window' } };
     function InferenceHarness() {
       const [result, setResult] = useState(null);
-      return <InferencePage latestTrace={traceWithHiddenData} latestInference={result} onInferenceComplete={(value) => setResult(value)} />;
+      return <InferencePage user={{ id: 'u1' }} latestTrace={traceWithHiddenData} latestInference={result} onInferenceComplete={(value) => setResult(value)} />;
     }
     render(<InferenceHarness />);
     await user.click(screen.getByRole('button', { name: 'Paste trace JSON' }));
@@ -132,7 +193,7 @@ describe('LimitScope dashboard', () => {
     globalThis.fetch = fetchFor({
       'POST /api/v1/inference': async () => jsonResponse({ error: { code: 'INVALID_REQUEST', message: 'searchSpace exceeds the candidate limit' } }, 422),
     });
-    render(<InferencePage latestTrace={trace} latestTraceLabel="Imported observations" onInferenceComplete={vi.fn()} />);
+    render(<InferencePage user={{ id: 'u1' }} latestTrace={trace} latestTraceLabel="Imported observations" onInferenceComplete={vi.fn()} />);
     expect(screen.getByRole('button', { name: 'Imported observations' })).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Run inference' }));
     expect(await screen.findByText('searchSpace exceeds the candidate limit')).toBeInTheDocument();
@@ -149,7 +210,7 @@ describe('LimitScope dashboard', () => {
     });
     function ExperimentHarness() {
       const [result, setResult] = useState(null);
-      return <ExperimentsPage latestTrace={trace} latestInference={inferencePayload} latestInferenceTrace={trace} latestExperiment={result} onExperimentComplete={setResult} />;
+      return <ExperimentsPage user={{ id: 'u1' }} latestTrace={trace} latestInference={inferencePayload} latestInferenceTrace={trace} latestExperiment={result} onExperimentComplete={setResult} />;
     }
     render(<ExperimentHarness />);
     await user.click(screen.getByRole('button', { name: 'Select an experiment' }));
@@ -166,12 +227,33 @@ describe('LimitScope dashboard', () => {
     globalThis.fetch = fetchFor({
       'POST /api/v1/benchmarks': async () => jsonResponse(benchmarkPayload, 201),
     });
-    render(<BenchmarksPage onBenchmarkComplete={vi.fn()} />);
+    render(<BenchmarksPage user={{ id: 'u1' }} onBenchmarkComplete={vi.fn()} />);
     expect(await screen.findByText('No benchmark history')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Run fixed benchmark' }));
     expect(await screen.findAllByText('100.0%')).not.toHaveLength(0);
     expect(screen.getByText('fixed-window-clean')).toBeInTheDocument();
     expect(screen.getByText(/do not establish accuracy on every possible limiter/i)).toBeInTheDocument();
+  });
+
+  it('guides guests to sign in without requesting private benchmark history', async () => {
+    const user = userEvent.setup();
+    const onShowAuth = vi.fn();
+    const fetchMock = fetchFor();
+    globalThis.fetch = fetchMock;
+    render(<BenchmarksPage user={null} onShowAuth={onShowAuth} onBenchmarkComplete={vi.fn()} />);
+    expect(await screen.findByText('Sign in to view saved summaries')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Sign in to run benchmark' }));
+    expect(onShowAuth).toHaveBeenCalledTimes(1);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('does not show an authentication failure for guest overview benchmark history', async () => {
+    const fetchMock = fetchFor();
+    globalThis.fetch = fetchMock;
+    render(<App />);
+    expect(await screen.findByText('Sign in to view your saved benchmark summaries.')).toBeInTheDocument();
+    expect(screen.queryByText('Could not load benchmark history')).not.toBeInTheDocument();
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/api/v1/benchmarks'))).toBe(false);
   });
 
   it('reports unavailable API responses in the overview', async () => {
@@ -188,7 +270,8 @@ describe('LimitScope dashboard', () => {
       json: async () => { throw new SyntaxError('Unexpected token'); },
     }));
     render(<App />);
-    expect(await screen.findAllByText(/service is temporarily unavailable/i)).toHaveLength(2);
+    expect(await screen.findAllByText(/service is temporarily unavailable/i)).toHaveLength(1);
+    expect(screen.getByText('Sign in to view your saved benchmark summaries.')).toBeInTheDocument();
     expect(screen.queryByText(/127\.0\.0\.1|local backend|npm start/i)).not.toBeInTheDocument();
     expect(screen.getByRole('navigation', { name: 'Main navigation' })).toBeInTheDocument();
   });
@@ -203,9 +286,9 @@ describe('LimitScope dashboard', () => {
       'GET /api/v1/api-profiles': async () => jsonResponse({ items: listed ? [profile] : [] }),
       'POST /api/v1/api-profiles': async () => { listed = true; return jsonResponse(profile, 201); },
       [`POST /api/v1/api-profiles/${profile.id}/import-preview`]: async () => jsonResponse(preview),
-      [`POST /api/v1/api-profiles/${profile.id}/imports`]: async () => jsonResponse({ ...preview, observation_count: 1 }, 201),
+      [`POST /api/v1/api-profiles/${profile.id}/imports`]: async () => jsonResponse({ ...preview, id: 'import-1', observation_count: 1 }, 201),
     });
-    render(<ApiObservationsPage onAnalyze={onAnalyze} />);
+    render(<ApiObservationsPage user={{ id: 'u1' }} onAnalyze={onAnalyze} />);
     await user.type(screen.getByLabelText('API name'), 'Authorized API');
     await user.click(screen.getByRole('button', { name: 'Register API' }));
     await user.click(await screen.findByRole('button', { name: /Authorized API/ }));
@@ -215,7 +298,7 @@ describe('LimitScope dashboard', () => {
     await user.click(screen.getByRole('button', { name: 'Preview and validate' }));
     expect(await screen.findByText('Validated preview')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Confirm import and analyze trace' }));
-    expect(onAnalyze).toHaveBeenCalledWith(trace);
+    expect(onAnalyze).toHaveBeenCalledWith(trace, { importId: 'import-1', profileId: profile.id });
   });
 
   it('rejects an oversized file before reading its contents', async () => {
@@ -225,7 +308,7 @@ describe('LimitScope dashboard', () => {
       'GET /api/v1/api-profiles': async () => jsonResponse({ items: [profile] }),
       [`GET /api/v1/api-profiles/${profile.id}`]: async () => jsonResponse({ ...profile, imports: [] }),
     });
-    render(<ApiObservationsPage onAnalyze={vi.fn()} />);
+    render(<ApiObservationsPage user={{ id: 'u1' }} onAnalyze={vi.fn()} />);
     await user.click(await screen.findByRole('button', { name: /Authorized API/ }));
     const file = new File(['x'.repeat(256 * 1024 + 1)], 'oversized.csv', { type: 'text/csv' });
     const readText = vi.fn(async () => 'should not be read');

@@ -52,7 +52,7 @@ function AmbiguityReport({ result }) {
   );
 }
 
-export default function InferencePage({ latestTrace, latestTraceLabel, latestInference, onInferenceComplete, onNavigateToPolicy }) {
+export default function InferencePage({ user, onShowAuth, latestTrace, latestTraceLabel, latestTraceSource, latestInference, onInferenceComplete, onNavigateToPolicy }) {
   const [trace, setTrace] = useState(latestTrace ?? null);
   const [gridDraft, setGridDraft] = useState(null);
   const [gridError, setGridError] = useState('');
@@ -69,6 +69,7 @@ export default function InferencePage({ latestTrace, latestTraceLabel, latestInf
 
   async function runInference(event) {
     event.preventDefault();
+    if (!user?.id) { onShowAuth?.(); return; }
     setError('');
     if (!trace) { setError('Choose a simulation trace or paste an observable trace.'); return; }
     if (gridError || !gridDraft?.grid) { setError(gridError || 'Create a valid candidate search space.'); return; }
@@ -78,7 +79,7 @@ export default function InferencePage({ latestTrace, latestTraceLabel, latestInf
     try {
       const observableTrace = buildObservableTrace(trace);
       const result = await api.infer({ trace: observableTrace, searchSpace: gridDraft.grid });
-      onInferenceComplete({ ...result, result: result.result }, observableTrace, gridDraft.grid);
+      onInferenceComplete({ ...result, result: result.result }, observableTrace, gridDraft.grid, trace === latestTrace ? latestTraceSource : null);
     } catch (requestError) {
       setError(requestError.message);
     } finally {
@@ -103,7 +104,7 @@ export default function InferencePage({ latestTrace, latestTraceLabel, latestInf
           {gridError && <p className="field-error" role="alert">{gridError}</p>}
           <div className="method-note"><strong>How to read fit</strong><span>Fit score is matching observations divided by trace length. It is a heuristic, not a probability. Search covers only the values shown above.</span></div>
           {error && <Notice tone="error" title="Inference could not run">{error}</Notice>}
-          <div className="form-submit-row"><span className="field-hint">The server validates the full trace and search bounds again.</span><button className="button button-primary" type="submit" disabled={loading}>{loading ? 'Scoring candidates…' : 'Run inference'}</button></div>
+          <div className="form-submit-row"><span className="field-hint">The server validates the full trace and search bounds again.</span><button className="button button-primary" type="submit" disabled={loading || (!user?.id && !onShowAuth)}>{!user?.id ? 'Sign in to run inference' : loading ? 'Scoring candidates…' : 'Run inference'}</button></div>
         </section>
       </form>
 

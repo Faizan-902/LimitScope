@@ -17,7 +17,9 @@ function readCsrfCookie() {
   // after another tab signs out and signs in again.
   for (const name of ['__Host-limitscope_csrf', 'limitscope_csrf']) {
     const match = document.cookie.match(new RegExp(`(?:^|;\\s*)${name}=([^;]+)`));
-    if (match) return decodeURIComponent(match[1]);
+    if (match) {
+      try { return decodeURIComponent(match[1]); } catch { return null; }
+    }
   }
   return null;
 }

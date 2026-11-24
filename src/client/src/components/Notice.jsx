@@ -22,12 +22,13 @@ export function EmptyState({ title, children, action }) {
   );
 }
 
-export function PageHeader({ eyebrow, title, children, aside }) {
+export function PageHeader({ eyebrow, title, children, aside, headingLevel = 1 }) {
+  const Heading = headingLevel === 2 ? 'h2' : 'h1';
   return (
     <header className="page-header">
       <div>
         {eyebrow && <p className="page-kicker">{eyebrow}</p>}
-        <h1>{title}</h1>
+        <Heading>{title}</Heading>
         {children && <p className="page-description">{children}</p>}
       </div>
       {aside && <div className="page-header-aside">{aside}</div>}

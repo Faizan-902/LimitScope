@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api/client.js';
 import { EmptyState, Notice, PageHeader, SectionHeading } from '../components/Notice.jsx';
 
@@ -23,10 +23,23 @@ export default function ApiObservationsPage({
   const [acceptedCodes, setAcceptedCodes] = useState('200, 201, 202, 204');
   const [rejectedCodes, setRejectedCodes] = useState('429');
   const [preview, setPreview] = useState(null);
+  const [pendingImport, setPendingImport] = useState(null);
+  const previewVersion = useRef(0);
+  const listVersion = useRef(0);
+  const accountVersion = useRef(0);
   const [registerError, setRegisterError] = useState('');
   const [importError, setImportError] = useState('');
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
+  const userId = user?.id ?? null;
+
+  function invalidatePreview() {
+    previewVersion.current += 1;
+    setPreview(null);
+    setPendingImport(null);
+    setMessage('');
+    return previewVersion.current;
+  }
 
   function importRequest() {
     const codes = (value) => value.split(',').map((part) => Number(part.trim())).filter(Number.isInteger);
@@ -34,34 +47,49 @@ export default function ApiObservationsPage({
   }
 
   const loadProfiles = useCallback(async () => {
-    if (user === null) {
+    const version = ++listVersion.current;
+    if (userId === null) {
       setProfiles([]);
       setRegisterError('');
       return;
     }
     try {
       const result = await api.listApiProfiles();
+      if (listVersion.current !== version) return;
       setProfiles(result.items ?? []);
       setRegisterError('');
     } catch (cause) {
+      if (listVersion.current !== version) return;
       if (cause?.status === 401 || cause?.code === 'UNAUTHORIZED') {
         setProfiles([]);
       } else {
         setRegisterError(cause.message);
       }
     }
-  }, [user]);
+  }, [userId]);
 
   async function openProfile(item) {
-    setProfile(item); setPreview(null); setImportError('');
-    try { const detail = await api.getApiProfile(item.id); setProfile(detail); setProfileImports(detail.imports ?? []); }
-    catch (cause) { setImportError(cause.message); }
+    const version = invalidatePreview();
+    setProfile(item); setProfileImports([]); setImportError('');
+    try {
+      const detail = await api.getApiProfile(item.id);
+      if (previewVersion.current === version) { setProfile(detail); setProfileImports(detail.imports ?? []); }
+    } catch (cause) { if (previewVersion.current === version) setImportError(cause.message); }
   }
 
   useEffect(() => { loadProfiles(); }, [loadProfiles]);
+  useEffect(() => {
+    accountVersion.current += 1;
+    previewVersion.current += 1;
+    setProfiles([]); setProfile(null); setProfileImports([]);
+    setPreview(null); setPendingImport(null); setFileText('');
+    setName(''); setBaseUrl(''); setNotes('');
+    setRegisterError(''); setImportError(''); setMessage(''); setBusy(false);
+  }, [userId]);
 
   async function register(event) {
     event.preventDefault(); setBusy(true); setRegisterError('');
+    const version = accountVersion.current;
 
     if (user === null) {
       setRegisterError('Authentication is required to register and isolate API profiles. Please sign in or create an account.');
@@ -73,9 +101,12 @@ export default function ApiObservationsPage({
 
     try {
       const saved = await api.createApiProfile({ name, baseUrl: baseUrl || null, notes: notes || null });
-      setProfile(saved); setName(''); setBaseUrl(''); setNotes(''); setMessage('API profile registered. Its URL is descriptive metadata only.'); await loadProfiles();
+      if (accountVersion.current !== version) return;
+      invalidatePreview(); setProfile(saved); setName(''); setBaseUrl(''); setNotes(''); setMessage('API profile registered. Its URL is descriptive metadata only.'); await loadProfiles();
+      if (accountVersion.current !== version) return;
       if (onProfileCreated) onProfileCreated(saved);
     } catch (cause) {
+      if (accountVersion.current !== version) return;
       if (cause?.status === 401 || cause?.code === 'UNAUTHORIZED') {
         setRegisterError('Authentication session expired or required. Please sign in to register API profiles.');
         if (onShowAuth) onShowAuth();
@@ -83,37 +114,46 @@ export default function ApiObservationsPage({
       } else {
         setRegisterError(cause.message);
       }
-    } finally { setBusy(false); }
+    } finally { if (accountVersion.current === version) setBusy(false); }
   }
 
   async function handleDeleteProfile(id) {
     if (typeof window !== 'undefined' && !window.confirm('Delete this API profile and its associated telemetry?')) return;
     setBusy(true); setRegisterError('');
+    const version = accountVersion.current;
     try {
       await api.deleteApiProfile(id);
+      if (accountVersion.current !== version) return;
       setProfile(null);
-      setPreview(null);
+      invalidatePreview();
       setProfileImports([]);
       setMessage('API profile deleted successfully.');
       await loadProfiles();
     } catch (cause) {
+      if (accountVersion.current !== version) return;
       if (cause?.status === 401 || cause?.code === 'UNAUTHORIZED') {
         setRegisterError('Authentication is required. Please sign in to delete API profiles.');
         if (onShowAuth) onShowAuth();
       } else {
         setRegisterError(cause.message);
       }
-    } finally { setBusy(false); }
+    } finally { if (accountVersion.current === version) setBusy(false); }
   }
 
   async function prepareImport(event) {
-    event.preventDefault(); setBusy(true); setImportError(''); setMessage(''); setPreview(null);
+    event.preventDefault(); setBusy(true); setImportError('');
+    const version = invalidatePreview();
     try {
       if (!profile) throw new Error('Select a registered API first.');
       if (new TextEncoder().encode(fileText).length > 256 * 1024) throw new Error('Import files are limited to 256 KiB.');
       const request = importRequest();
-      setPreview(await api.previewObservations(profile.id, request));
+      const result = await api.previewObservations(profile.id, request);
+      if (previewVersion.current === version) {
+        setPreview(result);
+        setPendingImport({ profileId: profile.id, request });
+      }
     } catch (cause) {
+      if (previewVersion.current !== version) return;
       if (cause?.status === 401 || cause?.code === 'UNAUTHORIZED') {
         setImportError('Authentication is required. Please sign in to import observations.');
         if (onShowAuth) onShowAuth();
@@ -124,12 +164,17 @@ export default function ApiObservationsPage({
   }
 
   async function saveImport() {
+    if (!pendingImport || profile?.id !== pendingImport.profileId) return;
+    const version = previewVersion.current;
+    const { profileId, request } = pendingImport;
     setBusy(true); setImportError('');
     try {
-      const saved = await api.importObservations(profile.id, importRequest());
+      const saved = await api.importObservations(profileId, request);
+      if (previewVersion.current !== version) return;
       setMessage(`Imported ${saved.observation_count} observations. Registered URL was not contacted.`);
-      setPreview(saved); setProfileImports((current) => [{ id: saved.id, source_format: saved.source_format ?? format, observation_count: saved.observation_count, created_at: saved.created_at }, ...current]); onAnalyze(saved.trace);
+      setPreview(saved); setPendingImport(null); setProfileImports((current) => [{ id: saved.id, source_format: saved.source_format ?? request.format, observation_count: saved.observation_count, created_at: saved.created_at }, ...current]); onAnalyze(saved.trace, { importId: saved.id, profileId });
     } catch (cause) {
+      if (previewVersion.current !== version) return;
       if (cause?.status === 401 || cause?.code === 'UNAUTHORIZED') {
         setImportError('Authentication is required. Please sign in to import observations.');
         if (onShowAuth) onShowAuth();
@@ -166,7 +211,7 @@ export default function ApiObservationsPage({
           </div>
         )}
         {!profiles.length ? <EmptyState title="No API profiles yet">Add a profile to organize an authorized observation import.</EmptyState> : <div className="profile-list">{profiles.map((item) => <button className={`profile-row ${profile?.id === item.id ? 'profile-row-active' : ''}`} key={item.id} onClick={() => openProfile(item)} type="button"><strong>{item.name}</strong><span>{item.base_url || 'No base URL'}</span><small>{new Date(item.created_at).toLocaleString()}</small></button>)}</div>}
-        {profileImports.length > 0 && <div className="profile-imports"><h3>Saved imports</h3>{profileImports.map((saved, idx) => <button key={saved.id || `saved-import-${idx}`} type="button" onClick={async () => { try { const loaded = await api.getObservationImport(saved.id); setPreview(loaded); onAnalyze(loaded.trace); } catch (cause) { setImportError(cause.message); } }}>{saved.observation_count} observations · {saved.source_format.toUpperCase()} · {new Date(saved.created_at).toLocaleDateString()}</button>)}</div>}
+        {profileImports.length > 0 && <div className="profile-imports"><h3>Saved imports</h3>{profileImports.map((saved, idx) => <button key={saved.id || `saved-import-${idx}`} type="button" onClick={async () => { const version = invalidatePreview(); try { const loaded = await api.getObservationImport(saved.id); if (previewVersion.current === version) { setPreview(loaded); onAnalyze(loaded.trace, { importId: loaded.id, profileId: loaded.profile_id }); } } catch (cause) { if (previewVersion.current === version) setImportError(cause.message); } }}>{saved.observation_count} observations · {saved.source_format.toUpperCase()} · {new Date(saved.created_at).toLocaleDateString()}</button>)}</div>}
         <form className="form-panel" onSubmit={register}>
           <h3>Register a profile</h3>
           {registerError && (
@@ -207,14 +252,14 @@ export default function ApiObservationsPage({
           )}
         />
         {profile ? <form className="form-panel" onSubmit={prepareImport}>
-          <div className="field-group"><label htmlFor="observation-file">CSV or JSON file · 256 KiB max</label><input id="observation-file" type="file" accept=".csv,.json,text/csv,application/json" onChange={async (event) => { const file = event.target.files?.[0]; if (!file) return; setPreview(null); setMessage(''); if (file.size > 256 * 1024) { setFileText(''); setImportError('Import files are limited to 256 KiB. Choose a smaller CSV or JSON file.'); return; } setImportError(''); setFormat(file.name.toLowerCase().endsWith('.json') ? 'json' : 'csv'); setFileText(await file.text()); }} /></div>
-          <div className="field-group"><label htmlFor="import-format">Format</label><select id="import-format" value={format} onChange={(event) => setFormat(event.target.value)}><option value="csv">CSV</option><option value="json">JSON</option></select></div>
+          <div className="field-group"><label htmlFor="observation-file">CSV or JSON file · 256 KiB max</label><input id="observation-file" type="file" accept=".csv,.json,text/csv,application/json" onChange={async (event) => { const file = event.target.files?.[0]; if (!file) return; const version = invalidatePreview(); if (file.size > 256 * 1024) { setFileText(''); setImportError('Import files are limited to 256 KiB. Choose a smaller CSV or JSON file.'); return; } setImportError(''); setFormat(file.name.toLowerCase().endsWith('.json') ? 'json' : 'csv'); const text = await file.text(); if (previewVersion.current === version) setFileText(text); }} /></div>
+          <div className="field-group"><label htmlFor="import-format">Format</label><select id="import-format" value={format} onChange={(event) => { invalidatePreview(); setFormat(event.target.value); }}><option value="csv">CSV</option><option value="json">JSON</option></select></div>
           <fieldset className="parameter-fieldset"><legend>Field and outcome mapping</legend><div className="form-grid">
-            <div className="field-group"><label htmlFor="map-time">Timestamp field</label><input id="map-time" value={timeField} onChange={(event) => setTimeField(event.target.value)} /></div>
-            <div className="field-group"><label htmlFor="map-status">HTTP status field</label><input id="map-status" value={statusField} onChange={(event) => setStatusField(event.target.value)} /></div>
-            <div className="field-group"><label htmlFor="map-outcome">Explicit outcome field</label><input id="map-outcome" value={outcomeField} onChange={(event) => setOutcomeField(event.target.value)} /></div>
-            <div className="field-group"><label htmlFor="map-accepted">Accepted status codes</label><input id="map-accepted" value={acceptedCodes} onChange={(event) => setAcceptedCodes(event.target.value)} /></div>
-            <div className="field-group"><label htmlFor="map-rejected">Rejected status codes</label><input id="map-rejected" value={rejectedCodes} onChange={(event) => setRejectedCodes(event.target.value)} /></div>
+            <div className="field-group"><label htmlFor="map-time">Timestamp field</label><input id="map-time" value={timeField} onChange={(event) => { invalidatePreview(); setTimeField(event.target.value); }} /></div>
+            <div className="field-group"><label htmlFor="map-status">HTTP status field</label><input id="map-status" value={statusField} onChange={(event) => { invalidatePreview(); setStatusField(event.target.value); }} /></div>
+            <div className="field-group"><label htmlFor="map-outcome">Explicit outcome field</label><input id="map-outcome" value={outcomeField} onChange={(event) => { invalidatePreview(); setOutcomeField(event.target.value); }} /></div>
+            <div className="field-group"><label htmlFor="map-accepted">Accepted status codes</label><input id="map-accepted" value={acceptedCodes} onChange={(event) => { invalidatePreview(); setAcceptedCodes(event.target.value); }} /></div>
+            <div className="field-group"><label htmlFor="map-rejected">Rejected status codes</label><input id="map-rejected" value={rejectedCodes} onChange={(event) => { invalidatePreview(); setRejectedCodes(event.target.value); }} /></div>
           </div></fieldset>
           <p className="field-hint">Required columns: timestamp and either accepted (true/false) or status (default accepted: 200, 201, 202, 204; rejected: 429). ISO 8601 must include a timezone. Numeric timestamps are milliseconds.</p>
           {importError && <Notice tone="error" title="Import could not be prepared">{importError}</Notice>}{message && <Notice tone="success">{message}</Notice>}
@@ -223,7 +268,7 @@ export default function ApiObservationsPage({
         {preview && <div className="page-stack import-preview"><SectionHeading title="Validated preview" detail={`${preview.records.length} observations · elapsed timestamps · approved rate-limit headers only`} />
           <div className="table-scroll"><table className="data-table"><thead><tr><th>Request</th><th>Elapsed</th><th>HTTP status</th><th>Outcome</th><th>Rate-limit headers</th></tr></thead><tbody>{preview.records.slice(0, 100).map((row, index) => <tr key={`${row.requestId}-${index}`}><td><code>{row.requestId}</code></td><td>{row.timestampMs} ms</td><td>{row.status ?? '—'}</td><td>{row.accepted ? 'Accepted' : 'Rejected'}</td><td><code>{Object.entries(row.headers).map(([key, value]) => `${key}: ${value}`).join(' · ') || '—'}</code></td></tr>)}</tbody></table></div>
           <p className="field-hint">Showing up to 100 rows. Other headers and request/response payloads are discarded. HTTP status does not prove the rejection was caused by rate limiting.</p>
-          <button className="button button-primary" type="button" disabled={busy} onClick={saveImport}>Confirm import and analyze trace</button>
+          {pendingImport && <button className="button button-primary" type="button" disabled={busy || profile?.id !== pendingImport.profileId} onClick={saveImport}>Confirm import and analyze trace</button>}
         </div>}
       </section>
     </div>

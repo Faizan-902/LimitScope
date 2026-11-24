@@ -1,4 +1,4 @@
-import { render, screen, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '../../src/client/src/App.jsx';
@@ -89,7 +89,7 @@ function fetchFor(routes = {}) {
     if (path === '/api/v1/api-profiles') return jsonResponse({ items: mockProfiles });
     if (path === `/api/v1/api-profiles/${mockProfiles[0].id}`) {
       return jsonResponse({
-        profile: mockProfiles[0],
+        ...mockProfiles[0],
         inspections: [mockSnapshot],
         imports: [],
       });
@@ -184,8 +184,19 @@ describe('LimitScope Phase 8 Features', () => {
     expect(screen.getByText('3600s')).toBeInTheDocument();
 
     const inspectBtn = screen.getByRole('button', { name: /Run One-Shot Inspection/i });
+    expect(inspectBtn).toBeDisabled();
+    const authorization = screen.getByRole('checkbox', { name: /I confirm I am authorized/i });
+    expect(authorization).toBeEnabled();
+    await user.click(authorization);
     expect(inspectBtn).not.toBeDisabled();
     await user.click(inspectBtn);
+  });
+
+  it('loads the selected inspection profile when profiles arrive after page mount', async () => {
+    const { rerender } = render(<InspectPage profiles={[]} activeProfileId="" />);
+    rerender(<InspectPage profiles={mockProfiles} activeProfileId={mockProfiles[0].id} />);
+    expect(await screen.findByRole('checkbox', { name: /I confirm I am authorized/i })).toBeEnabled();
+    expect(screen.getByLabelText('Select Registered API Profile')).toHaveValue(mockProfiles[0].id);
   });
 
   it('policy advisor renders recommendations, copy snippet, and simulates policy', async () => {
@@ -205,6 +216,34 @@ describe('LimitScope Phase 8 Features', () => {
     await user.click(simBtn);
     expect(await screen.findByText(/Simulation Comparison/i)).toBeInTheDocument();
     expect(screen.getByText('Rejections Avoided:')).toBeInTheDocument();
+  });
+
+  it('keeps policy and simulation results bound to the selected profile', async () => {
+    const user = userEvent.setup();
+    let releaseOldPolicy;
+    let releaseOldSimulation;
+    const oldPolicy = new Promise((resolve) => { releaseOldPolicy = resolve; });
+    const oldSimulation = new Promise((resolve) => { releaseOldSimulation = resolve; });
+    let policyGets = 0;
+    globalThis.fetch = fetchFor({
+      [`GET /api/v1/api-profiles/${mockProfiles[0].id}/policy`]: () => {
+        policyGets += 1;
+        return policyGets === 1 ? jsonResponse(mockPolicy) : oldPolicy;
+      },
+      [`GET /api/v1/api-profiles/${mockProfiles[1].id}/policy`]: () => jsonResponse({ error: { message: 'Not found' } }, 404),
+      [`POST /api/v1/api-profiles/${mockProfiles[0].id}/simulate-policy`]: () => oldSimulation,
+    });
+    render(<PolicyAdvisorPage profiles={mockProfiles} activeProfileId={mockProfiles[0].id} />);
+    expect(await screen.findByText('1200 ms')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /Simulate Policy vs Naive Workload/i }));
+    await user.selectOptions(screen.getByLabelText('Select API Profile'), mockProfiles[1].id);
+    expect(screen.queryByText('1200 ms')).not.toBeInTheDocument();
+    await act(async () => { releaseOldSimulation(jsonResponse(mockSim)); await oldSimulation; });
+    expect(screen.queryByText(/Simulation Comparison/i)).not.toBeInTheDocument();
+    await user.selectOptions(screen.getByLabelText('Select API Profile'), mockProfiles[0].id);
+    await user.selectOptions(screen.getByLabelText('Select API Profile'), mockProfiles[1].id);
+    await act(async () => { releaseOldPolicy(jsonResponse(mockPolicy)); await oldPolicy; });
+    await waitFor(() => expect(screen.queryByText('1200 ms')).not.toBeInTheDocument());
   });
 
   it('comparison page renders side-by-side metrics for two profiles', async () => {
@@ -284,6 +323,20 @@ describe('LimitScope Phase 8 Features', () => {
     expect(screen.queryByText('architect@example.test')).not.toBeInTheDocument();
   });
 
+  it('reports a failed sign out and preserves the signed-in state', async () => {
+    const user = userEvent.setup();
+    globalThis.fetch = fetchFor({
+      '/api/v1/auth/me': () => jsonResponse({ user: { id: 'u1', email: 'architect@example.test', emailVerified: true } }),
+      'POST /api/v1/auth/signout': () => jsonResponse({ error: { message: 'Session service unavailable' } }, 503),
+    });
+    render(<App />);
+    await user.click(await screen.findByTitle('Account Settings'));
+    await user.click(screen.getByRole('button', { name: /Sign Out/i }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not sign out');
+    expect(screen.getAllByText('architect@example.test').length).toBeGreaterThan(0);
+    expect(screen.queryByRole('button', { name: 'Sign In' })).not.toBeInTheDocument();
+  });
+
   it('inspect page displays error banner when outbound inspection is disabled or rate limited', async () => {
     const user = userEvent.setup();
     globalThis.fetch = fetchFor({
@@ -293,9 +346,47 @@ describe('LimitScope Phase 8 Features', () => {
 
     render(<InspectPage profiles={mockProfiles} activeProfileId={mockProfiles[0].id} />);
     const inspectBtn = await screen.findByRole('button', { name: /Run One-Shot Inspection/i });
+    await user.click(await screen.findByRole('checkbox', { name: /I confirm I am authorized/i }));
     await user.click(inspectBtn);
 
     expect(await screen.findByRole('alert')).toHaveTextContent(/Active outbound inspection is currently disabled/i);
+  });
+
+  it('profile switch clears authorization and ignores an older profile response', async () => {
+    const user = userEvent.setup();
+    let finishOld;
+    const oldResponse = new Promise((resolve) => { finishOld = resolve; });
+    const outbound = vi.fn(() => jsonResponse({ error: { message: 'Disabled' } }, 403));
+    globalThis.fetch = fetchFor({
+      [`GET /api/v1/api-profiles/${mockProfiles[0].id}`]: () => oldResponse,
+      [`GET /api/v1/api-profiles/${mockProfiles[1].id}`]: () => jsonResponse({ ...mockProfiles[1], inspections: [] }),
+      [`POST /api/v1/api-profiles/${mockProfiles[1].id}/inspect`]: outbound,
+    });
+    render(<InspectPage profiles={mockProfiles} activeProfileId={mockProfiles[0].id} />);
+    const checkbox = screen.getByRole('checkbox', { name: /I confirm I am authorized/i });
+    expect(checkbox).toBeDisabled();
+    await user.selectOptions(screen.getByLabelText('Select Registered API Profile'), mockProfiles[1].id);
+    expect(checkbox).not.toBeChecked();
+    expect(screen.getByRole('button', { name: 'Run One-Shot Inspection' })).toBeDisabled();
+    await screen.findByText(mockProfiles[1].base_url);
+    expect(outbound).not.toHaveBeenCalled();
+    finishOld(jsonResponse({ ...mockProfiles[0], inspections: [] }));
+    expect(checkbox).not.toBeChecked();
+  });
+
+  it('does not carry confirmed authorization to another profile', async () => {
+    const user = userEvent.setup();
+    globalThis.fetch = fetchFor({
+      [`GET /api/v1/api-profiles/${mockProfiles[1].id}`]: () => jsonResponse({ ...mockProfiles[1], inspections: [] }),
+    });
+    render(<InspectPage profiles={mockProfiles} activeProfileId={mockProfiles[0].id} />);
+    const checkbox = await screen.findByRole('checkbox', { name: /I confirm I am authorized/i });
+    await screen.findByText('Latest Inspection Snapshot');
+    await user.click(checkbox);
+    expect(checkbox).toBeChecked();
+    await user.selectOptions(screen.getByLabelText('Select Registered API Profile'), mockProfiles[1].id);
+    expect(checkbox).not.toBeChecked();
+    expect(screen.getByRole('button', { name: 'Run One-Shot Inspection' })).toBeDisabled();
   });
 
   it('confirms Google Sign-In is absent from dashboard, overview, account settings, and main layout', async () => {
@@ -308,5 +399,31 @@ describe('LimitScope Phase 8 Features', () => {
     expect(await screen.findByText('API connected')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /Continue with Google/i })).not.toBeInTheDocument();
     expect(screen.queryByText(/OR CONTINUE WITH EMAIL/i)).not.toBeInTheDocument();
+  });
+});
+
+describe('Policy inference selection', () => {
+  it('only submits inference and import IDs for the matching profile', async () => {
+    const user = userEvent.setup();
+    const inference = { bestCandidates: [{ model: 'token-bucket', parameters: { capacity: 2, refillRatePerSecond: 1 } }] };
+    let submitted;
+    globalThis.fetch = fetchFor({
+      [`GET /api/v1/api-profiles/${mockProfiles[0].id}/policy`]: () => jsonResponse({ error: { message: 'Not found' } }, 404),
+      [`POST /api/v1/api-profiles/${mockProfiles[0].id}/policy`]: (options) => {
+        submitted = JSON.parse(options.body);
+        return jsonResponse(mockPolicy, 201);
+      },
+    });
+    render(<PolicyAdvisorPage profiles={mockProfiles} activeProfileId={mockProfiles[0].id} latestInference={{ id: 'run-1', result: inference }} inferenceTraceSource={{ importId: 'import-1', profileId: mockProfiles[0].id }} />);
+    const confirmation = screen.getByRole('checkbox', { name: /latest inference from this profile/i });
+    expect(confirmation).toBeChecked();
+    await user.click(screen.getByRole('button', { name: /Synthesize Policy Advisor/i }));
+    expect(await screen.findByText('1200 ms')).toBeInTheDocument();
+    expect(submitted).toEqual({ inferenceId: 'run-1', importId: 'import-1' });
+    await user.click(confirmation);
+    await user.click(screen.getByRole('button', { name: /Synthesize Policy Advisor/i }));
+    await waitFor(() => expect(submitted).toEqual({}));
+    await user.selectOptions(screen.getByLabelText('Select API Profile'), mockProfiles[1].id);
+    expect(screen.queryByRole('checkbox', { name: /latest inference from this profile/i })).not.toBeInTheDocument();
   });
 });

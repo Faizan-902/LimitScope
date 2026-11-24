@@ -643,7 +643,7 @@ code, .mono-text { font-family: var(--mono); }
   border-radius: 2px;
   margin-bottom: 8px;
 }
-.workflow-step-card h4 {
+.workflow-step-card h3 {
   margin: 0 0 6px;
   font-size: 14px;
   font-weight: 600;
@@ -712,7 +712,7 @@ code, .mono-text { font-family: var(--mono); }
   border-radius: var(--radius-sm);
   padding: 14px;
 }
-.budget-guardrails-card h4 {
+.budget-guardrails-card h3 {
   margin: 0 0 8px;
   font-size: 11px;
   font-weight: 600;
@@ -776,7 +776,7 @@ code, .mono-text { font-family: var(--mono); }
   justify-content: center;
 }
 
-.auth-header h2 {
+.auth-header h1 {
   margin: 0 0 6px;
   font-family: inherit;
   font-size: 21px;
@@ -1834,7 +1834,7 @@ code, .mono-text { font-family: var(--mono); }
     max-width: 100%;
     box-sizing: border-box;
   }
-  .auth-header h2 {
+  .auth-header h1 {
     font-size: 19px;
   }
   .auth-subtext {

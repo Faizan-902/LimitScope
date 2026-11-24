@@ -1,7 +1,11 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { api } from '../api/client.js';
 
-export default function PolicyAdvisorPage({ profiles = [], activeProfileId, latestInference, onNavigate }) {
+function hasMatchingInference(latestInference, inferenceTraceSource, profileId) {
+  return Boolean(latestInference?.id && latestInference?.result && inferenceTraceSource?.importId && inferenceTraceSource.profileId === profileId);
+}
+
+export default function PolicyAdvisorPage({ profiles = [], activeProfileId, latestInference, inferenceTraceSource, onNavigate }) {
   const [selectedId, setSelectedId] = useState(activeProfileId ?? profiles[0]?.id ?? '');
   const [policyData, setPolicyData] = useState(null);
   const [loading, setLoading] = useState(false);
@@ -10,55 +14,113 @@ export default function PolicyAdvisorPage({ profiles = [], activeProfileId, late
   const [simResult, setSimResult] = useState(null);
   const [simulating, setSimulating] = useState(false);
   const [error, setError] = useState(null);
+  const [useInference, setUseInference] = useState(() => hasMatchingInference(latestInference, inferenceTraceSource, selectedId));
+  const selectionVersion = useRef(0);
+  const policyVersion = useRef(0);
+  const copyTimeout = useRef(null);
+
+  useEffect(() => () => clearTimeout(copyTimeout.current), []);
 
   useEffect(() => {
-    if (!selectedId) return;
+    setUseInference(hasMatchingInference(latestInference, inferenceTraceSource, selectedId));
+  }, [latestInference, inferenceTraceSource, selectedId]);
+
+  useEffect(() => {
+    if (selectedId && profiles.some((profile) => profile.id === selectedId)) return;
+    const nextId = profiles.find((profile) => profile.id === activeProfileId)?.id ?? profiles[0]?.id ?? '';
+    if (nextId !== selectedId) handleSelectProfile(nextId);
+  }, [activeProfileId, profiles, selectedId]);
+
+  useEffect(() => {
+    if (!selectedId) return undefined;
+    let cancelled = false;
+    const version = selectionVersion.current;
     setLoading(true);
+    setPolicyData(null);
+    setSimResult(null);
     api.getPolicy(selectedId)
-      .then((data) => setPolicyData(data))
-      .catch(() => setPolicyData(null))
-      .finally(() => setLoading(false));
+      .then((data) => { if (!cancelled && version === selectionVersion.current) { policyVersion.current += 1; setPolicyData(data); } })
+      .catch(() => { if (!cancelled && version === selectionVersion.current) setPolicyData(null); })
+      .finally(() => { if (!cancelled && version === selectionVersion.current) setLoading(false); });
+    return () => { cancelled = true; };
   }, [selectedId]);
+
+  function handleSelectProfile(id) {
+    selectionVersion.current += 1;
+    policyVersion.current += 1;
+    setSelectedId(id);
+    setPolicyData(null);
+    setSimResult(null);
+    setError(null);
+    setUseInference(false);
+    setCopied(false);
+    clearTimeout(copyTimeout.current);
+    setLoading(false);
+    setGenerating(false);
+    setSimulating(false);
+  }
 
   async function handleGeneratePolicy() {
     if (!selectedId) return;
+    const version = selectionVersion.current;
     setGenerating(true);
     setError(null);
     try {
       const data = await api.generatePolicy(selectedId, {
-        inferenceResult: latestInference ?? undefined,
+        ...(useInference && inferenceTraceSource?.profileId === selectedId ? {
+          inferenceId: latestInference.id,
+          importId: inferenceTraceSource.importId,
+        } : {}),
       });
+      if (version !== selectionVersion.current) return;
+      policyVersion.current += 1;
       setPolicyData(data);
+      setSimResult(null);
     } catch (err) {
-      setError(err.message);
+      if (version === selectionVersion.current) setError(err.message);
     } finally {
-      setGenerating(false);
+      if (version === selectionVersion.current) setGenerating(false);
     }
   }
 
   async function handleSimulate() {
     if (!selectedId) return;
+    const selection = selectionVersion.current;
+    const policy = policyVersion.current;
     setSimulating(true);
+    setError(null);
     try {
       const sim = await api.simulatePolicy(selectedId, {
-        model: policyData?.leadingModel ?? 'fixed-window',
+        model: policyData?.leadingModel && policyData.leadingModel !== 'generic' ? policyData.leadingModel : 'fixed-window',
         parameters: policyData?.exportJson?.parameters ?? { limit: 10, windowMs: 1000 },
         policy: policyData?.recommendations ?? {},
         workload: { count: 30 },
       });
-      setSimResult(sim);
+      if (selection === selectionVersion.current && policy === policyVersion.current) setSimResult(sim);
     } catch (err) {
-      setError(err.message);
+      if (selection === selectionVersion.current && policy === policyVersion.current) setError(err.message);
     } finally {
-      setSimulating(false);
+      if (selection === selectionVersion.current) setSimulating(false);
     }
   }
 
-  function handleCopySnippet() {
+  async function handleCopySnippet() {
     if (!policyData?.clientCodeSnippet) return;
-    navigator.clipboard.writeText(policyData.clientCodeSnippet);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
+    const selection = selectionVersion.current;
+    const policy = policyVersion.current;
+    setCopied(false);
+    setError(null);
+    clearTimeout(copyTimeout.current);
+    try {
+      await navigator.clipboard.writeText(policyData.clientCodeSnippet);
+      if (selection !== selectionVersion.current || policy !== policyVersion.current) return;
+      setCopied(true);
+      copyTimeout.current = setTimeout(() => setCopied(false), 2000);
+    } catch {
+      if (selection === selectionVersion.current && policy === policyVersion.current) {
+        setError('Could not copy the code snippet. Select and copy the code manually.');
+      }
+    }
   }
 
   function downloadFile(content, filename, type) {
@@ -111,7 +173,7 @@ export default function PolicyAdvisorPage({ profiles = [], activeProfileId, late
               <select
                 id="policy-profile-select"
                 value={selectedId}
-                onChange={(e) => setSelectedId(e.target.value)}
+                onChange={(e) => handleSelectProfile(e.target.value)}
               >
                 {profiles.map((p) => (
                   <option key={p.id} value={p.id}>{p.name}</option>
@@ -123,12 +185,19 @@ export default function PolicyAdvisorPage({ profiles = [], activeProfileId, late
                 type="button"
                 className="btn-primary"
                 onClick={handleGeneratePolicy}
-                disabled={!selectedId || generating}
+                disabled={!selectedId || generating || loading}
               >
                 {generating ? 'Generating Policy...' : 'Synthesize Policy Advisor'}
               </button>
             </div>
           </div>
+
+      {latestInference?.result && inferenceTraceSource?.profileId === selectedId && (
+        <label className="checkbox-row">
+          <input type="checkbox" checked={useInference} onChange={(event) => setUseInference(event.target.checked)} />
+          <span>Use the latest inference from this profile's saved observations.</span>
+        </label>
+      )}
 
       {!policyData && !loading && (
         <div className="panel empty-state">

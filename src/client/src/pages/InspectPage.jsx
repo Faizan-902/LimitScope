@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { api } from '../api/client.js';
 
 export default function InspectPage({
@@ -21,22 +21,23 @@ export default function InspectPage({
   const [latestSnapshot, setLatestSnapshot] = useState(null);
   const [latestObsResult, setLatestObsResult] = useState(null);
   const [error, setError] = useState(null);
+  const selectedRef = useRef(selectedId);
+  const requestVersion = useRef(0);
 
   const loadProfile = useCallback(async (id) => {
     if (!id) return;
+    const version = ++requestVersion.current;
     setLoading(true);
     setError(null);
     try {
       const data = await api.getApiProfile(id);
+      if (version !== requestVersion.current || selectedRef.current !== id) return;
       setProfileData(data);
-      setAuthAck(Boolean(data?.profile?.auth_ack ?? data?.auth_ack ?? data?.profile?.authAck ?? data?.authAck));
-      if (data.inspections && data.inspections.length > 0) {
-        setLatestSnapshot(data.inspections[0]);
-      }
+      setLatestSnapshot(data.inspections?.[0] ?? null);
     } catch (err) {
-      setError(err.message);
+      if (version === requestVersion.current) setError(err.message);
     } finally {
-      setLoading(false);
+      if (version === requestVersion.current) setLoading(false);
     }
   }, []);
 
@@ -44,23 +45,40 @@ export default function InspectPage({
     if (selectedId) loadProfile(selectedId);
   }, [selectedId, loadProfile]);
 
+  useEffect(() => {
+    if (selectedId && profiles.some((profile) => profile.id === selectedId)) return;
+    const nextId = profiles.find((profile) => profile.id === activeProfileId)?.id ?? profiles[0]?.id ?? '';
+    if (nextId === selectedId) return;
+    selectedRef.current = nextId;
+    requestVersion.current += 1;
+    setSelectedId(nextId);
+    setProfileData(null);
+    setLatestSnapshot(null);
+    setLatestObsResult(null);
+    setAuthAck(false);
+    setError(null);
+    setLoading(Boolean(nextId));
+  }, [activeProfileId, profiles, selectedId]);
+
   async function handleOneShotInspect() {
-    if (!selectedId) return;
+    if (!selectedId || !authAck || loading || profileData?.id !== selectedId) return;
     setInspecting(true);
     setError(null);
     try {
       const snapshot = await api.inspectProfile(selectedId, { authAck: true });
-      setLatestSnapshot(snapshot);
-      await loadProfile(selectedId);
+      if (selectedRef.current === selectedId) {
+        setLatestSnapshot(snapshot);
+        await loadProfile(selectedId);
+      }
     } catch (err) {
-      setError(err.message);
+      if (selectedRef.current === selectedId) setError(err.message);
     } finally {
       setInspecting(false);
     }
   }
 
   async function handleControlledObserve() {
-    if (!selectedId) return;
+    if (!selectedId || !authAck || loading || profileData?.id !== selectedId) return;
     setObserving(true);
     setError(null);
     try {
@@ -69,16 +87,18 @@ export default function InspectPage({
         requestCount: obsCount,
         interArrivalMs: obsInterval,
       });
-      setLatestObsResult(result);
-      await loadProfile(selectedId);
+      if (selectedRef.current === selectedId) {
+        setLatestObsResult(result);
+        await loadProfile(selectedId);
+      }
     } catch (err) {
-      setError(err.message);
+      if (selectedRef.current === selectedId) setError(err.message);
     } finally {
       setObserving(false);
     }
   }
 
-  const profile = (profileData?.profile ?? (profileData?.id ? profileData : null)) ?? profiles.find((p) => p.id === selectedId);
+  const profile = profileData ?? profiles.find((p) => p.id === selectedId);
   const targetUrl = profile?.base_url ?? profile?.baseUrl ?? null;
 
   return (
@@ -134,10 +154,19 @@ export default function InspectPage({
                   id="inspect-profile-select"
                   value={selectedId}
                   onChange={(e) => {
-                    setSelectedId(e.target.value);
-                    if (onSelectProfile) onSelectProfile(e.target.value);
+                    const id = e.target.value;
+                    selectedRef.current = id;
+                    requestVersion.current += 1;
+                    setSelectedId(id);
+                    setProfileData(null);
+                    setLatestSnapshot(null);
+                    setLatestObsResult(null);
+                    setAuthAck(false);
+                    setError(null);
+                    setLoading(true);
+                    if (onSelectProfile) onSelectProfile(id);
                   }}
-                  disabled={loading || inspecting || observing}
+                  disabled={inspecting || observing}
                 >
                   {profiles.map((p) => (
                     <option key={p.id} value={p.id}>
@@ -172,6 +201,7 @@ export default function InspectPage({
                 <input
                   type="checkbox"
                   checked={authAck}
+                  disabled={loading || profileData?.id !== selectedId}
                   onChange={(e) => setAuthAck(e.target.checked)}
                 />
                 I confirm I am authorized to inspect this endpoint for rate-limit analysis.
@@ -182,7 +212,7 @@ export default function InspectPage({
               type="button"
               className="btn-primary"
               onClick={handleOneShotInspect}
-              disabled={!authAck || inspecting || observing}
+              disabled={!authAck || loading || profileData?.id !== selectedId || inspecting || observing}
             >
               {inspecting ? 'Inspecting...' : 'Run One-Shot Inspection'}
             </button>
@@ -210,13 +240,13 @@ export default function InspectPage({
                   <div className="header-badge">
                     <span className="badge-label">Reset In</span>
                     <span className="badge-value">
-                      {latestSnapshot.extractedLimits?.resetSeconds ? `${latestSnapshot.extractedLimits.resetSeconds}s` : 'N/A'}
+                      {latestSnapshot.extractedLimits?.resetSeconds != null ? `${latestSnapshot.extractedLimits.resetSeconds}s` : 'N/A'}
                     </span>
                   </div>
                   <div className="header-badge">
                     <span className="badge-label">Retry-After</span>
                     <span className="badge-value">
-                      {latestSnapshot.extractedLimits?.retryAfterSeconds ? `${latestSnapshot.extractedLimits.retryAfterSeconds}s` : 'None'}
+                      {latestSnapshot.extractedLimits?.retryAfterSeconds != null ? `${latestSnapshot.extractedLimits.retryAfterSeconds}s` : 'None'}
                     </span>
                   </div>
                 </div>
@@ -248,14 +278,15 @@ export default function InspectPage({
                 />
               </div>
               <div className="form-group">
-                <label htmlFor="obs-interval">Interval (ms, min 2000)</label>
+                <label htmlFor="obs-interval">Interval (ms, 2000–60000)</label>
                 <input
                   id="obs-interval"
                   type="number"
                   min={2000}
+                  max={60000}
                   step={500}
                   value={obsInterval}
-                  onChange={(e) => setObsInterval(Math.max(2000, Number(e.target.value)))}
+                  onChange={(e) => setObsInterval(Math.max(2000, Math.min(60000, Number(e.target.value))))}
                   disabled={observing}
                 />
               </div>
@@ -269,7 +300,7 @@ export default function InspectPage({
               type="button"
               className="btn-accent"
               onClick={handleControlledObserve}
-              disabled={!authAck || inspecting || observing}
+              disabled={!authAck || loading || profileData?.id !== selectedId || inspecting || observing}
             >
               {observing ? 'Collecting Observations...' : `Run Observation (${obsCount} requests)`}
             </button>
@@ -279,11 +310,11 @@ export default function InspectPage({
                 <h4>Observation Run Complete</h4>
                 <p><strong>Stop Reason:</strong> {latestObsResult.stopReason}</p>
                 <p><strong>Observations Collected:</strong> {latestObsResult.observationCount}</p>
-                {onAnalyzeTrace && (
+                {onAnalyzeTrace && latestObsResult.trace && (
                   <button
                     type="button"
                     className="btn-primary"
-                    onClick={() => onAnalyzeTrace(latestObsResult.trace)}
+                    onClick={() => onAnalyzeTrace(latestObsResult.trace, { importId: latestObsResult.id, profileId: latestObsResult.profileId })}
                   >
                     Analyze Plausible Algorithms in Analysis Workspace →
                   </button>

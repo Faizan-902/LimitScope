@@ -26,6 +26,14 @@ export default function AuthPage({ initialMode = 'signin', onAuthSuccess, onCanc
     setMode(linkMode);
     const linkToken = params.get('token');
     if (linkToken) setToken(linkToken);
+    params.delete('token');
+    params.delete('mode');
+    const search = params.toString();
+    try {
+      window.history.replaceState(window.history.state, '', `${window.location.pathname}${search ? `?${search}` : ''}${window.location.hash}`);
+    } catch {
+      // The token stays in memory if browser history is unavailable.
+    }
   }, []);
 
   useEffect(() => {
@@ -99,10 +107,12 @@ export default function AuthPage({ initialMode = 'signin', onAuthSuccess, onCanc
         setMessage({ type: 'info', text: res.message });
       } else if (mode === 'reset') {
         const res = await api.resetPassword({ token, password });
+        setToken('');
         setMessage({ type: 'success', text: res.message });
         setMode('signin');
       } else if (mode === 'verify') {
         const res = await api.verifyEmail({ token });
+        setToken('');
         setMessage({ type: 'success', text: res.message });
         setMode('signin');
       }
@@ -119,13 +129,13 @@ export default function AuthPage({ initialMode = 'signin', onAuthSuccess, onCanc
         <div className="auth-logo-wrap">
           <BrandLogo variant="light" mode="full" />
         </div>
-        <h2>
+        <h1>
           {mode === 'signin' && 'Welcome back'}
           {mode === 'signup' && 'Create your account'}
           {mode === 'forgot' && 'Reset your password'}
           {mode === 'reset' && 'Set a new password'}
           {mode === 'verify' && 'Verify your email'}
-        </h2>
+        </h1>
         <p className="auth-subtext">
           {mode === 'signin' && 'Sign in to LimitScope to access rate-limit intelligence, client policies, and telemetry.'}
           {mode === 'signup' && 'Create your LimitScope account to register APIs, observe throttling, and generate policies.'}

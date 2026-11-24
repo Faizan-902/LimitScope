@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api/client.js';
 import { formatNumber, formatPercent } from '../data/models.js';
 import { EmptyState, Notice, PageHeader, SectionHeading } from '../components/Notice.jsx';
@@ -46,7 +46,7 @@ function TrialTable({ trials }) {
   </div>;
 }
 
-export default function BenchmarksPage({ latestBenchmark, onBenchmarkComplete }) {
+export default function BenchmarksPage({ user, onShowAuth, latestBenchmark, onBenchmarkComplete }) {
   const [history, setHistory] = useState([]);
   const [historyState, setHistoryState] = useState('loading');
   const [historyError, setHistoryError] = useState('');
@@ -55,19 +55,30 @@ export default function BenchmarksPage({ latestBenchmark, onBenchmarkComplete })
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [selectedId, setSelectedId] = useState('');
+  const historyVersion = useRef(0);
+  const userId = user?.id ?? null;
 
   const loadHistory = useCallback(async () => {
+    const version = ++historyVersion.current;
+    if (!userId) {
+      setHistory([]);
+      setHistoryState('guest');
+      setHistoryError('');
+      return;
+    }
     setHistoryState('loading');
     setHistoryError('');
     try {
       const payload = await api.listBenchmarks(20);
+      if (historyVersion.current !== version) return;
       setHistory(Array.isArray(payload?.items) ? payload.items : []);
       setHistoryState('loaded');
     } catch (requestError) {
+      if (historyVersion.current !== version) return;
       setHistoryError(requestError.message);
       setHistoryState('error');
     }
-  }, []);
+  }, [userId]);
 
   useEffect(() => { loadHistory(); }, [loadHistory]);
   useEffect(() => {
@@ -78,6 +89,7 @@ export default function BenchmarksPage({ latestBenchmark, onBenchmarkComplete })
   }, [latestBenchmark]);
 
   async function runBenchmark() {
+    if (!userId) { onShowAuth?.(); return; }
     if (loading) return;
     setLoading(true);
     setError('');
@@ -116,13 +128,14 @@ export default function BenchmarksPage({ latestBenchmark, onBenchmarkComplete })
         <div><SectionHeading title="Run benchmark" detail="Uses the backend's fixed trace schedules, candidate grid, and noise seeds." />
           <p className="method-note"><strong>Measured timing</strong><span>Inference timings use a local high-resolution clock and vary with machine and system load.</span></p>
         </div>
-        <button className="button button-primary" type="button" disabled={loading} onClick={runBenchmark}>{loading ? 'Running 11 trials…' : 'Run fixed benchmark'}</button>
+        <button className="button button-primary" type="button" disabled={loading || (!userId && !onShowAuth)} onClick={runBenchmark}>{!userId ? 'Sign in to run benchmark' : loading ? 'Running 11 trials…' : 'Run fixed benchmark'}</button>
       </section>
       {error && <Notice tone="error" title="Benchmark request failed">{error}</Notice>}
 
       <div className="benchmark-layout">
         <section className="panel benchmark-history-panel">
           <SectionHeading title="Saved summaries" detail="The API returns the latest 20 benchmark summaries." />
+          {historyState === 'guest' && <EmptyState title="Sign in to view saved summaries">Benchmark history belongs to your account.</EmptyState>}
           {historyState === 'loading' && <p className="loading-line" role="status">Loading saved summaries…</p>}
           {historyState === 'error' && <Notice tone="error" title="Could not load saved summaries" onRetry={loadHistory}>{historyError}</Notice>}
           {historyState === 'loaded' && history.length === 0 && <EmptyState title="No benchmark history">Run the fixed benchmark to save a summary.</EmptyState>}

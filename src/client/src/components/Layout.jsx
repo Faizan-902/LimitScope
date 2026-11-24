@@ -1,3 +1,4 @@
+import { useEffect, useRef } from 'react';
 import { BrandLogo } from './BrandLogo.jsx';
 
 const NAV_ITEMS = [
@@ -30,19 +31,37 @@ const PAGE_META = {
 };
 
 export function Layout({ page, onNavigate, connection, user, onShowAuth, onSignOut, children }) {
+  const previousPage = useRef(page);
+  useEffect(() => {
+    if (previousPage.current === page) return;
+    previousPage.current = page;
+    document.getElementById('main-content')?.focus();
+  }, [page]);
   const [group, title] = PAGE_META[page] ?? ['Workspace', 'Not Found'];
   const primaryItems = NAV_ITEMS.filter((i) => i.section === 'primary');
   const labItems = NAV_ITEMS.filter((i) => i.section === 'lab');
 
   return (
-    <div className="app-shell">
+    <div className={`app-shell ${page === 'overview' ? 'is-overview' : ''}`}>
       <a className="skip-link" href="#main-content">Skip to workspace</a>
-      <aside className="sidebar">
+      <header className="instrument-header">
+        <div className="instrument-masthead">
         <div className="brand-lockup">
           <BrandLogo variant="dark" mode="full" />
         </div>
+        <div className="masthead-context"><span>API behavior observatory</span><span>Simulation-first / v0.1</span></div>
+        <div className="signal-ruler" aria-hidden="true" />
+        <div className="topbar-right">
+          <div className={`connection-pill connection-${connection.state}`} role="status" aria-live="polite">
+            <span className="connection-dot" />
+            <span>{connection.state === 'checking' ? 'Checking API' : connection.state === 'online' ? 'API connected' : 'API unavailable'}</span>
+            {connection.state === 'offline' && <button type="button" onClick={connection.retry}>Retry</button>}
+          </div>
+          {user ? <button type="button" className="user-btn" onClick={() => onNavigate('account')} title="Account Settings"><span className="user-avatar-circle">{user.email[0].toUpperCase()}</span><span className="user-email-text">{user.email}</span></button>
+            : page !== 'auth' ? <button type="button" className="btn-signin-topbar" onClick={onShowAuth}>Sign In <span aria-hidden="true">↗</span></button> : null}
+        </div>
+        </div>
         <nav className="primary-nav" aria-label="Main navigation">
-          <p className="nav-label">API Intelligence</p>
           {primaryItems.map((item) => (
             <button
               className={`nav-link ${page === item.id ? 'is-active' : ''}`}
@@ -57,7 +76,7 @@ export function Layout({ page, onNavigate, connection, user, onShowAuth, onSignO
             </button>
           ))}
 
-          <p className="nav-label nav-label-spaced">Simulation & Benchmarks</p>
+          <span className="nav-divider" aria-hidden="true" />
           {labItems.map((item) => (
             <button
               className={`nav-link ${page === item.id ? 'is-active' : ''}`}
@@ -72,11 +91,7 @@ export function Layout({ page, onNavigate, connection, user, onShowAuth, onSignO
             </button>
           ))}
         </nav>
-        <div className="sidebar-footnote">
-          <span className="simulation-glyph" aria-hidden="true">⌁</span>
-          <p>Predefined models.<br />Observable evidence.</p>
-        </div>
-      </aside>
+      </header>
 
       <div className="app-main">
         <header className="topbar">
@@ -86,35 +101,7 @@ export function Layout({ page, onNavigate, connection, user, onShowAuth, onSignO
             <strong>{title}</strong>
           </div>
 
-          <div className="topbar-right">
-            <div className={`connection-pill connection-${connection.state}`} role="status" aria-live="polite">
-              <span className="connection-dot" />
-              <span>{connection.state === 'checking' ? 'Checking API' : connection.state === 'online' ? 'API connected' : 'API unavailable'}</span>
-              {connection.state === 'offline' && <button type="button" onClick={connection.retry}>Retry</button>}
-            </div>
-
-            {user ? (
-              <div className="user-profile-badge">
-                <button
-                  type="button"
-                  className="user-btn"
-                  onClick={() => onNavigate('account')}
-                  title="Account Settings"
-                >
-                  <span className="user-avatar-circle">{user.email[0].toUpperCase()}</span>
-                  <span className="user-email-text">{user.email}</span>
-                </button>
-              </div>
-            ) : page !== 'auth' ? (
-              <button
-                type="button"
-                className="btn-signin-topbar"
-                onClick={onShowAuth}
-              >
-                Sign In
-              </button>
-            ) : null}
-          </div>
+          <span className="workspace-mode">Observable evidence / finite search</span>
         </header>
         <main id="main-content" className="workspace-content" tabIndex={-1}>
           {children}

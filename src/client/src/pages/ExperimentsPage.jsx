@@ -44,7 +44,7 @@ function Recommendation({ result }) {
   );
 }
 
-export default function ExperimentsPage({ latestTrace, latestTraceLabel, latestInference, latestInferenceTrace, latestSearchSpace, latestExperiment, onExperimentComplete }) {
+export default function ExperimentsPage({ user, onShowAuth, latestTrace, latestTraceLabel, latestInference, latestInferenceTrace, latestSearchSpace, latestExperiment, onExperimentComplete }) {
   const [useInference, setUseInference] = useState(Boolean(latestInference && latestInferenceTrace));
   const [trace, setTrace] = useState(useInference ? latestInferenceTrace : latestTrace ?? null);
   const [gridDraft, setGridDraft] = useState(null);
@@ -67,6 +67,7 @@ export default function ExperimentsPage({ latestTrace, latestTraceLabel, latestI
 
   async function run(event) {
     event.preventDefault();
+    if (!user?.id) { onShowAuth?.(); return; }
     setError('');
     if (!trace) { setError('Choose a trace before selecting an experiment.'); return; }
     if (useInference && !latestInference) { setError('Run inference first, or choose a candidate search space.'); return; }
@@ -117,7 +118,7 @@ export default function ExperimentsPage({ latestTrace, latestTraceLabel, latestI
             <div className="field-group"><label htmlFor="experiment-max-schedules">Maximum schedules</label><input id="experiment-max-schedules" type="number" min="1" max="20" step="1" value={maxSchedules} onChange={(event) => setMaxSchedules(event.target.value)} /></div>
           </div>
           {error && <Notice tone="error" title="Experiment selection failed">{error}</Notice>}
-          <div className="form-submit-row"><span className="field-hint">Predictions are generated in virtual time by the existing API.</span><button className="button button-primary" type="submit" disabled={loading}>{loading ? 'Evaluating schedules…' : 'Select an experiment'}</button></div>
+          <div className="form-submit-row"><span className="field-hint">Predictions are generated in virtual time by the existing API.</span><button className="button button-primary" type="submit" disabled={loading || (!user?.id && !onShowAuth)}>{!user?.id ? 'Sign in to select an experiment' : loading ? 'Evaluating schedules…' : 'Select an experiment'}</button></div>
         </section>
       </form>
       {latestExperiment ? <Recommendation result={latestExperiment.result} /> : <section className="panel result-placeholder"><SectionHeading title="Recommendation" detail="The highest-separation schedule will appear here." /><EmptyState title="No experiment selected">Choose candidates and a trace to compare the proposed schedules.</EmptyState></section>}

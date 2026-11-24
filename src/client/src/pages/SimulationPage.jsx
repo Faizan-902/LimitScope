@@ -12,7 +12,7 @@ const WORKLOADS = [
   ['random', 'Seeded random', 'Sorted request times repeat with the same seed.'],
 ];
 
-export default function SimulationPage({ latestSimulation, onSimulationComplete, onUseTrace }) {
+export default function SimulationPage({ user, onShowAuth, latestSimulation, onSimulationComplete, onUseTrace }) {
   const [model, setModel] = useState('fixed-window');
   const [parameters, setParameters] = useState({ ...MODELS['fixed-window'].defaults });
   const [workloadType, setWorkloadType] = useState('sequential');
@@ -67,6 +67,7 @@ export default function SimulationPage({ latestSimulation, onSimulationComplete,
 
   async function run(event) {
     event.preventDefault();
+    if (!user?.id) { onShowAuth?.(); return; }
     const message = validate();
     setValidation(message);
     setError('');
@@ -152,7 +153,7 @@ export default function SimulationPage({ latestSimulation, onSimulationComplete,
           </fieldset>
 
           {(validation || error) && <Notice tone="error" title={validation ? 'Check the simulation settings' : 'Simulation failed'}>{validation || error}</Notice>}
-          <div className="form-submit-row"><span className="field-hint">Results are saved by the API and returned with a record ID.</span><button className="button button-primary" type="submit" disabled={loading}>{loading ? 'Generating trace…' : 'Generate trace'}</button></div>
+          <div className="form-submit-row"><span className="field-hint">Results are saved by the API and returned with a record ID.</span><button className="button button-primary" type="submit" disabled={loading || (!user?.id && !onShowAuth)}>{!user?.id ? 'Sign in to generate trace' : loading ? 'Generating trace…' : 'Generate trace'}</button></div>
         </form>
 
         <div className="simulation-results">

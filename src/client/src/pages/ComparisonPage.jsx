@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api } from '../api/client.js';
 
 export default function ComparisonPage({ profiles = [], onNavigate }) {
@@ -7,6 +7,15 @@ export default function ComparisonPage({ profiles = [], onNavigate }) {
   const [comparison, setComparison] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
+  const requestVersion = useRef(0);
+
+  useEffect(() => {
+    requestVersion.current += 1;
+    setComparison(null);
+    setError(null);
+    setLoading(false);
+    return () => { requestVersion.current += 1; };
+  }, [profileIdA, profileIdB, profiles]);
 
   useEffect(() => {
     if (profiles.length > 0) {
@@ -20,16 +29,18 @@ export default function ComparisonPage({ profiles = [], onNavigate }) {
   }, [profiles, profileIdA, profileIdB]);
 
   async function handleCompare() {
-    if (!profileIdA || !profileIdB) return;
+    if (!profileIdA || !profileIdB || profileIdA === profileIdB || loading) return;
+    const version = ++requestVersion.current;
     setLoading(true);
     setError(null);
+    setComparison(null);
     try {
       const data = await api.compareProfiles({ profileIdA, profileIdB });
-      setComparison(data);
+      if (version === requestVersion.current) setComparison(data);
     } catch (err) {
-      setError(err.message);
+      if (version === requestVersion.current) setError(err.message);
     } finally {
-      setLoading(false);
+      if (version === requestVersion.current) setLoading(false);
     }
   }
 

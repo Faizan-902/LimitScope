@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api/client.js';
 import { MODELS, MODEL_KEYS, formatPercent } from '../data/models.js';
 import { EmptyState, Notice, PageHeader, SectionHeading } from '../components/Notice.jsx';
 import { RecordLookup } from '../components/RecordLookup.jsx';
+import { ObservatoryHero } from '../components/ObservatoryHero.jsx';
 
 const WORKFLOW_STEPS = [
   {
@@ -37,7 +38,7 @@ const WORKFLOW_STEPS = [
     step: '05',
     id: 'inference',
     title: 'Analyze Candidate Algorithms',
-    desc: 'Score candidate limiters across 5 models: Token Bucket, Leaky Bucket, Fixed/Sliding Window, Concurrency.',
+    desc: 'Score candidate limiters across five models: fixed window, sliding log, sliding counter, token bucket, and leaky bucket.',
     actionText: 'Run inference',
   },
   {
@@ -79,33 +80,48 @@ export default function OverviewPage({
   const [history, setHistory] = useState([]);
   const [historyState, setHistoryState] = useState('loading');
   const [historyError, setHistoryError] = useState('');
+  const historyVersion = useRef(0);
+  const userId = user?.id ?? null;
 
   const loadHistory = useCallback(async () => {
+    const version = ++historyVersion.current;
+    if (!userId) {
+      setHistory([]);
+      setHistoryState('guest');
+      setHistoryError('');
+      return;
+    }
     setHistoryState('loading');
     setHistoryError('');
     try {
       const payload = await api.listBenchmarks(5);
+      if (historyVersion.current !== version) return;
       setHistory(Array.isArray(payload?.items) ? payload.items : []);
       setHistoryState('loaded');
     } catch (error) {
+      if (historyVersion.current !== version) return;
       setHistoryError(error.message);
       setHistoryState('error');
     }
-  }, []);
+  }, [userId]);
 
   useEffect(() => {
     loadHistory();
   }, [loadHistory]);
 
   return (
-    <div className="page-stack">
+    <div className="page-stack overview-observatory">
+      <ObservatoryHero onNavigate={onNavigate} connection={connection} profileCount={profiles.length} />
+      <div className="overview-introduction">
       <PageHeader
+        headingLevel={2}
         eyebrow="LimitScope / API Rate-Limit Intelligence"
         title="API rate-limit intelligence, algorithm analysis & client policy advisor."
       >
-        A complete, evidence-based platform for investigating API rate limits. Inspect reported headers,
-        infer candidate algorithms, and synthesize conservative client policies with zero unauthorized load testing.
+        A simulation-first workspace for investigating API rate limits. Inspect reported headers when explicitly authorized,
+        infer candidate algorithms, and synthesize conservative client policies from observable evidence.
       </PageHeader>
+      </div>
 
       {/* Connectivity & Operational Health Banner */}
       {connection.state === 'offline' && (
@@ -186,7 +202,7 @@ export default function OverviewPage({
       </section>
 
       {/* 8-Step Primary Workflow */}
-      <section className="workspace-section">
+      <section className="workspace-section" id="investigation-workflow">
         <SectionHeading
           title="Primary Investigation Workflow"
           detail="Complete the end-to-end pipeline with a single registered API, or compare multiple services."
@@ -195,7 +211,7 @@ export default function OverviewPage({
           {WORKFLOW_STEPS.map((s) => (
             <div className="workflow-step-card" key={s.step}>
               <div className="step-badge">{s.step}</div>
-              <h4>{s.title}</h4>
+              <h3>{s.title}</h3>
               <p>{s.desc}</p>
               <button
                 type="button"
@@ -318,7 +334,7 @@ export default function OverviewPage({
 
           {/* Outbound Budget Rules Callout */}
           <div className="budget-guardrails-card">
-            <h4>Outbound Request Guardrails (Anti-DDoS)</h4>
+            <h3>Outbound Request Guardrails (Anti-DDoS)</h3>
             <div className="guardrail-limits">
               <div><span>Per-Profile:</span> <strong>Max 30 req/hr · 100 req/day</strong></div>
               <div><span>Target Host:</span> <strong>Max 30 req/hr · 100 req/day</strong></div>
@@ -342,6 +358,7 @@ export default function OverviewPage({
               }
             />
             {historyState === 'loading' && <p className="loading-line" role="status">Loading benchmark history…</p>}
+            {historyState === 'guest' && <p className="field-hint">Sign in to view your saved benchmark summaries.</p>}
             {historyState === 'error' && (
               <Notice tone="error" title="Could not load benchmark history" onRetry={loadHistory}>
                 {historyError}

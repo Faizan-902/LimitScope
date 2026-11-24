@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from './api/client.js';
 import { Layout } from './components/Layout.jsx';
 import OverviewPage from './pages/OverviewPage.jsx';
@@ -29,17 +29,13 @@ const VALID_PAGES = new Set([
   'auth',
 ]);
 
-const isJsdom = typeof navigator !== 'undefined' && /jsdom/i.test(navigator.userAgent);
-
 function getInitialPage(initialPage) {
-  if (typeof window !== 'undefined' && !isJsdom) {
+  if (typeof window !== 'undefined') {
+    const qPage = new URLSearchParams(window.location.search).get('page');
+    if (VALID_PAGES.has(qPage)) return qPage;
     if (window.location?.pathname) {
       const path = window.location.pathname.replace(/^\/+|\/+$/g, '');
       if (VALID_PAGES.has(path)) return path;
-    }
-    if (window.location?.search) {
-      const qPage = new URLSearchParams(window.location.search).get('page');
-      if (VALID_PAGES.has(qPage)) return qPage;
     }
   }
   return initialPage;
@@ -51,9 +47,10 @@ export default function App({ initialPage = 'overview' }) {
   const navigate = useCallback((newPage) => {
     const targetPage = VALID_PAGES.has(newPage) ? newPage : 'overview';
     setPage(targetPage);
-    if (typeof window !== 'undefined' && !isJsdom && window.history?.pushState) {
+    if (typeof window !== 'undefined' && window.history?.pushState) {
       try {
         const url = new URL(window.location.href);
+        url.pathname = '/';
         if (targetPage === 'overview') {
           url.searchParams.delete('page');
         } else {
@@ -73,8 +70,7 @@ export default function App({ initialPage = 'overview' }) {
       if (statePage && VALID_PAGES.has(statePage)) {
         setPage(statePage);
       } else {
-        const qPage = new URLSearchParams(window.location.search).get('page');
-        setPage(VALID_PAGES.has(qPage) ? qPage : 'overview');
+        setPage(getInitialPage('overview'));
       }
     };
     window.addEventListener('popstate', onPop);
@@ -91,6 +87,17 @@ export default function App({ initialPage = 'overview' }) {
   const [latestExperiment, setLatestExperiment] = useState(null);
   const [latestBenchmark, setLatestBenchmark] = useState(null);
   const [importedTrace, setImportedTrace] = useState(null);
+  const [importedTraceSource, setImportedTraceSource] = useState(null);
+  const [inferenceTraceSource, setInferenceTraceSource] = useState(null);
+  const [authError, setAuthError] = useState('');
+  const authGeneration = useRef(0);
+  const renderGeneration = authGeneration.current;
+
+  const clearWorkspace = useCallback(() => {
+    setProfiles([]); setActiveProfileId(''); setLatestSimulation(null); setLatestInference(null);
+    setLatestInferenceTrace(null); setLatestSearchSpace(null); setLatestExperiment(null); setLatestBenchmark(null);
+    setImportedTrace(null); setImportedTraceSource(null); setInferenceTraceSource(null);
+  }, []);
 
   const activeTraceLabel = importedTrace ? 'Imported observations' : 'Latest simulation trace';
 
@@ -112,21 +119,26 @@ export default function App({ initialPage = 'overview' }) {
   }, []);
 
   const loadCurrentUser = useCallback(async () => {
+    const generation = authGeneration.current;
     try {
       const res = await api.me();
+      if (generation !== authGeneration.current) return;
       if (res?.user) {
         setUser(res.user);
       } else {
         setUser(null);
       }
     } catch {
+      if (generation !== authGeneration.current) return;
       setUser(null);
     }
   }, []);
 
   const loadProfiles = useCallback(async () => {
+    const generation = authGeneration.current;
     try {
       const res = await api.listApiProfiles();
+      if (generation !== authGeneration.current) return;
       const items = Array.isArray(res?.items) ? res.items : [];
       setProfiles(items);
       setActiveProfileId((current) => {
@@ -134,7 +146,9 @@ export default function App({ initialPage = 'overview' }) {
         return items[0]?.id ?? '';
       });
     } catch {
+      if (generation !== authGeneration.current) return;
       setProfiles([]);
+      setActiveProfileId('');
     }
   }, []);
 
@@ -152,58 +166,89 @@ export default function App({ initialPage = 'overview' }) {
   }, [page, navigate]);
 
   const handleSignOut = useCallback(async () => {
+    const generation = authGeneration.current;
+    setAuthError('');
     try {
       await api.signout();
-    } catch {
-      // ignore
+    } catch (error) {
+      if (generation === authGeneration.current) setAuthError(`Could not sign out: ${error.message}`);
+      return;
     }
+    if (generation !== authGeneration.current) return;
+    authGeneration.current += 1;
+    clearWorkspace();
     setUser(null);
-    await loadProfiles();
     navigate('overview');
-  }, [loadProfiles, navigate]);
+  }, [clearWorkspace, navigate]);
 
   const handleAuthSuccess = useCallback(async (newUser) => {
+    authGeneration.current += 1;
+    const generation = authGeneration.current;
+    clearWorkspace();
+    setAuthError('');
     setUser(newUser);
     await loadProfiles();
+    if (generation !== authGeneration.current) return;
     const destination = returnPage && VALID_PAGES.has(returnPage) && returnPage !== 'auth' ? returnPage : 'overview';
     setReturnPage(null);
     navigate(destination);
-  }, [loadProfiles, navigate, returnPage]);
+  }, [clearWorkspace, loadProfiles, navigate, returnPage]);
 
-  const handleInferenceComplete = useCallback((result, trace, searchSpace) => {
+  const handleInferenceComplete = useCallback((result, trace, searchSpace, source) => {
+    if (renderGeneration !== authGeneration.current) return;
     setLatestInference(result);
     setLatestInferenceTrace(trace);
     setLatestSearchSpace(searchSpace);
+    setInferenceTraceSource(source);
     setLatestExperiment(null);
     navigate('inference');
-  }, [navigate]);
+  }, [navigate, renderGeneration]);
 
   const handleSimulationComplete = useCallback((result) => {
+    if (renderGeneration !== authGeneration.current) return;
     setLatestSimulation(result);
+    setImportedTrace(null);
+    setImportedTraceSource(null);
+    setLatestInference(null);
+    setLatestInferenceTrace(null);
+    setLatestSearchSpace(null);
+    setLatestExperiment(null);
+    setInferenceTraceSource(null);
     navigate('simulation');
     setConnection((prev) => ({ ...prev, state: 'online', message: '' }));
-  }, [navigate]);
+  }, [navigate, renderGeneration]);
 
   const handleExperimentComplete = useCallback((result) => {
+    if (renderGeneration !== authGeneration.current) return;
     setLatestExperiment(result);
     navigate('experiments');
-  }, [navigate]);
+  }, [navigate, renderGeneration]);
 
   const handleBenchmarkComplete = useCallback((result) => {
+    if (renderGeneration !== authGeneration.current) return;
     setLatestBenchmark(result);
     navigate('benchmarks');
-  }, [navigate]);
+  }, [navigate, renderGeneration]);
 
-  const handleImportedTrace = useCallback((trace) => {
+  const handleImportedTrace = useCallback((trace, source) => {
+    if (renderGeneration !== authGeneration.current) return;
     setImportedTrace(trace);
+    setImportedTraceSource(source ?? null);
+    if (source?.profileId) setActiveProfileId(source.profileId);
     setLatestInference(null);
+    setLatestInferenceTrace(null);
+    setLatestSearchSpace(null);
+    setLatestExperiment(null);
+    setInferenceTraceSource(null);
     navigate('inference');
-  }, [navigate]);
+  }, [navigate, renderGeneration]);
 
   let view;
   if (page === 'simulation') {
     view = (
       <SimulationPage
+        user={user}
+        onShowAuth={() => showAuth('simulation')}
         latestSimulation={latestSimulation}
         onSimulationComplete={handleSimulationComplete}
         onUseTrace={() => navigate('inference')}
@@ -212,8 +257,11 @@ export default function App({ initialPage = 'overview' }) {
   } else if (page === 'inference') {
     view = (
       <InferencePage
+        user={user}
+        onShowAuth={() => showAuth('inference')}
         latestTrace={importedTrace ?? latestSimulation?.trace ?? null}
         latestTraceLabel={activeTraceLabel}
+        latestTraceSource={importedTrace ? importedTraceSource : null}
         latestInference={latestInference}
         onInferenceComplete={handleInferenceComplete}
         onNavigateToPolicy={() => navigate('policy')}
@@ -222,6 +270,8 @@ export default function App({ initialPage = 'overview' }) {
   } else if (page === 'experiments') {
     view = (
       <ExperimentsPage
+        user={user}
+        onShowAuth={() => showAuth('experiments')}
         latestTrace={importedTrace ?? latestSimulation?.trace ?? null}
         latestTraceLabel={activeTraceLabel}
         latestInference={latestInference}
@@ -234,6 +284,8 @@ export default function App({ initialPage = 'overview' }) {
   } else if (page === 'benchmarks') {
     view = (
       <BenchmarksPage
+        user={user}
+        onShowAuth={() => showAuth('benchmarks')}
         latestBenchmark={latestBenchmark}
         onBenchmarkComplete={handleBenchmarkComplete}
       />
@@ -241,6 +293,7 @@ export default function App({ initialPage = 'overview' }) {
   } else if (page === 'observations') {
     view = (
       <ApiObservationsPage
+        key={user?.id ?? 'guest'}
         user={user}
         onShowAuth={() => showAuth('observations')}
         onNavigate={navigate}
@@ -263,9 +316,11 @@ export default function App({ initialPage = 'overview' }) {
   } else if (page === 'policy') {
     view = (
       <PolicyAdvisorPage
+        key={user?.id ?? 'guest'}
         profiles={profiles}
         activeProfileId={activeProfileId}
         latestInference={latestInference}
+        inferenceTraceSource={inferenceTraceSource}
         onNavigate={navigate}
       />
     );
@@ -339,6 +394,7 @@ export default function App({ initialPage = 'overview' }) {
       onShowAuth={() => showAuth(page)}
       onSignOut={handleSignOut}
     >
+      {authError && <div className="notice notice-error" role="alert">{authError}</div>}
       {view}
     </Layout>
   );
