@@ -59,12 +59,16 @@ jobs:
         run: |
           psql -h 127.0.0.1 -U limitscope -d limitscope_ci_fresh -v ON_ERROR_STOP=1 \
             -c "INSERT INTO users (id, email) VALUES ('00000000-0000-4000-8000-000000000111', 'recovery-marker@example.test')"
-          pg_dump -h 127.0.0.1 -U limitscope -Fc --no-owner \
-            -f /tmp/limitscope-ci-recovery.dump limitscope_ci_fresh
+          # Use the service image's client tools. Newer runner-installed clients
+          # can emit settings (such as transaction_timeout) absent in PG16.
+          docker exec -e PGPASSWORD="$PGPASSWORD" '${{ job.services.postgres.id }}' \
+            pg_dump -h 127.0.0.1 -U limitscope -Fc --no-owner \
+            limitscope_ci_fresh > /tmp/limitscope-ci-recovery.dump
           psql -h 127.0.0.1 -U limitscope -d limitscope_test -v ON_ERROR_STOP=1 \
             -c 'CREATE DATABASE limitscope_ci_recovered'
-          pg_restore -h 127.0.0.1 -U limitscope --exit-on-error --no-owner \
-            -d limitscope_ci_recovered /tmp/limitscope-ci-recovery.dump
+          docker exec -i -e PGPASSWORD="$PGPASSWORD" '${{ job.services.postgres.id }}' \
+            pg_restore -h 127.0.0.1 -U limitscope --exit-on-error --no-owner \
+            -d limitscope_ci_recovered < /tmp/limitscope-ci-recovery.dump
           DATABASE_URL='postgresql://limitscope:limitscope-test@127.0.0.1:5432/limitscope_ci_recovered' \
           DIRECT_URL='postgresql://limitscope:limitscope-test@127.0.0.1:5432/limitscope_ci_recovered' \
             npx prisma migrate status | tee /tmp/limitscope-restore-status.txt

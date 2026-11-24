@@ -17,6 +17,7 @@
 - Made password reset, session rotation, account ownership, and per-user quotas transactional.
 - Bounded outbound DNS and transport timeouts and fenced distributed inspection leases.
 - Return retryable, non-cacheable JSON errors if serverless initialization fails.
+- Use PostgreSQL 16 backup and restore clients from the CI service container, avoiding incompatible SQL emitted by newer runner-installed clients.
 
 ### Security
 
@@ -26,8 +27,8 @@
 
 ### Validation
 
-- PostgreSQL 16: six migrations applied to a fresh disposable test database.
-- Backend suite: 343 tests passed, zero failures or skips. This includes the synthetic E2E tests.
+- Six migrations applied to a fresh disposable database on the local PostgreSQL 18.6 server; GitHub CI separately verifies PostgreSQL 16.
+- Backend suite: 344 tests passed, zero failures or skips. This includes the synthetic E2E tests.
 - Separate PostgreSQL integration suite: 9 passed. Separate synthetic E2E invocation: 111 passed.
 - Frontend suite: 60 passed. ESLint, production build, and whitespace checks passed.
 - Dependency audit: zero reported vulnerabilities. Eleven deterministic benchmark fixtures completed.

@@ -18,3 +18,10 @@ test('CI proves a fresh PostgreSQL database can deploy every Prisma migration', 
   assert.match(ci, /CREATE DATABASE limitscope_ci_fresh/);
   assert.match(ci, /DIRECT_URL=.*limitscope_ci_fresh/);
 });
+
+test('backup and restore clients come from the PostgreSQL service image, not the runner', () => {
+  assert.match(ci, /docker exec[^\n]*job\.services\.postgres\.id[^\n]*\n\s+pg_dump/);
+  assert.match(ci, /docker exec -i[^\n]*job\.services\.postgres\.id[^\n]*\n\s+pg_restore/);
+  assert.match(ci, /--exit-on-error --no-owner/);
+  assert.match(ci, /SELECT count\(\*\) FROM users WHERE email = 'recovery-marker@example\.test'/);
+});
