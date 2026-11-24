@@ -30,17 +30,33 @@ All `/api/v1` requests are bounded by the existing strict JSON shape and 256 KiB
 | Experiment selection | 20 candidates, 20 schedules, 10 requests per schedule, 20,000 replays |
 | Persisted simulations, inference results, experiments | 1,000 rows per table |
 | Persisted benchmark summaries | 250 rows |
+| Accounts | 5,000 globally |
+| API profiles | 100 globally; 20 per account |
+| Observation imports | 500 globally; 100 per account; 50 per profile |
 
-Rate-limit keys come from the socket peer address locally. In hosted mode Express trusts exactly one proxy hop and Vercel overwrites `X-Forwarded-For` with the client address; client-supplied forwarding headers are never trusted. The general API counters and concurrency gate remain per-instance defense-in-depth in hosted mode. Do not describe them as global limits: use platform edge/WAF rate limits, or replace them with a shared store before relying on a fleet-wide budget. Authentication limits are the exception: hosted mode uses the durable shared limiter described below. At the stored-row cap, writes fail with `503 STORAGE_CAPACITY_REACHED`; old rows are not automatically deleted. Export and back up records before any separately approved maintenance. Large or repeated reads are rate-limited too. There is no automatic retention job or delete API.
+Rate-limit keys come from the socket peer address locally. In hosted mode Express trusts exactly one proxy hop and Vercel overwrites `X-Forwarded-For` with the client address; client-supplied forwarding headers are never trusted. Hosted general and expensive request-rate counters use transactional PostgreSQL windows across instances and fail closed with `503 RATE_LIMIT_UNAVAILABLE` when the store fails. The simultaneous expensive-operation gate remains per-instance, so its limit of two is not a fleet-wide bound; verify deployment-level concurrency controls before relying on it as a global cap. Local mode uses in-memory counters. Hosted authentication limits use the separate durable shared scope described below. At the stored-row cap, writes fail with `503 STORAGE_CAPACITY_REACHED`; user records are never automatically deleted. Users can delete their analysis records, profiles, and individual observation imports through owner-checked APIs. An operator-run command can prune expired ephemeral rows as described below. Export and back up records before other maintenance.
 
 The benchmark endpoint always uses the fixed seeded benchmark suite. No API accepts a target URL, hostname, uploaded code, script, proxy configuration, or custom benchmark executable. Simulation and inference modules make no network requests. PostgreSQL, Google OAuth endpoints (when configured), and the configured email transport are the application's network dependencies; package installation, audits, and CI require their ordinary registry and runner network access.
 
 ## Authentication and session security
 
+### Request diagnostics
+
+Every HTTP response carries a generated `X-Request-Id`. JSON log events include
+`entryPoint: "http"`, the request ID, method, matched route template, status,
+and elapsed milliseconds. Database and unexpected failures also emit a
+`request_failure` event with a stable error code; readiness failure emits
+`readiness_failure`. Log fields exclude request bodies, raw URLs, query
+parameters, authorization headers, account identifiers, and error messages.
+Use aggregated `http_request` events to track request volume, 5xx rate, and
+latency percentiles; group by route template and status class. These events
+are emitted per invocation; production alerting and aggregation still require
+a configured log sink.
+
 - **Password Security**: Argon2id via `@node-rs/argon2` with high-memory, multi-iteration parameters. Passwords are never stored in plaintext or logged.
-- **Sessions & Cookies**: High-entropy session tokens are stored as SHA-256 hashes in PostgreSQL and sent in `HttpOnly`, `SameSite=Lax`, `Path=/` cookies. Hosted mode issues and accepts only `__Host-limitscope_session` and `__Host-limitscope_csrf` (`Secure`, no `Domain`); local HTTP development uses `limitscope_session` and `limitscope_csrf`. Hosted mode deliberately does not accept the legacy names: a sibling subdomain can plant a `Domain=` legacy cookie, which would be a session-fixation primitive. Hosted users therefore sign in once after upgrading to the prefixed names. Sessions have a 7-day absolute expiry and are also rejected when older than 24 hours, measured from creation (an idle-touch timestamp is a pending migration).
+- **Sessions & Cookies**: High-entropy session tokens are stored as SHA-256 hashes in PostgreSQL and sent in `HttpOnly`, `SameSite=Lax`, `Path=/` cookies. Hosted mode issues and accepts only `__Host-limitscope_session` and `__Host-limitscope_csrf` (`Secure`, no `Domain`); local HTTP development uses `limitscope_session` and `limitscope_csrf`. Hosted mode deliberately does not accept the legacy names: a sibling subdomain can plant a `Domain=` legacy cookie, which would be a session-fixation primitive. Hosted users therefore sign in once after upgrading to the prefixed names. Sessions expire after seven days or 24 hours of inactivity; activity writes are limited to at most once per minute per session under ordinary sequential use. Existing sessions retain their creation time as the initial activity timestamp during migration.
 - **CSRF Defense**: State-changing requests that carry a session cookie require a double-submit match between the CSRF cookie and the `x-csrf-token` header, compared in constant time. Pre-authentication endpoints (sign-in, sign-up, forgot/reset password, verify/resend verification) are exempt because they are covered by the Origin guard, require JSON bodies, and must work before a session cookie exists. Bearer-token requests carry no ambient credential and are not CSRF-checked.
-- **Session Revocation**: Explicit sign-out soft-revokes the session (`revoked_at`) and clears both current and legacy cookie names. Password changes and resets revoke all of the user's sessions. Session rotation on sign-in revokes the previous token.
+- **Session Revocation**: Explicit sign-out soft-revokes the session (`revoked_at`) and clears both current and legacy cookie names. Password changes and resets revoke all of the user's sessions. Session rotation creates the replacement and revokes the previous token in one transaction. Password sign-in locks the user row and checks that the verified password hash is still current, so a concurrent reset cannot leave an old-password session active.
 - **Google OAuth 2.0**: Server-side authorization-code flow using `google-auth-library` with S256 PKCE. State, OIDC nonce, and the PKCE verifier are generated with cryptographic randomness, stored in short-lived `HttpOnly` cookies (prefixed in hosted mode), compared in constant time, and cleared on completion or failure. The verifier is mandatory at token exchange. Every callback branch — success, provider error/cancellation, and code-less hits — requires the state cookie issued to that browser, so a forged callback cannot end or imitate someone else's handshake. The ID token's signature, issuer, audience, and expiry are verified by the library; the audience check is mandatory. `email_verified` must be `true`. Accounts are linked by verified email only; an existing local account whose email is not verified is never attached automatically. Callback errors return the browser to a pre-approved origin with a non-sensitive message. Audit events record only provider and outcome/reason — never codes, tokens, subjects, verifiers, or email addresses.
 - **Per-Action Rate Limiting** (fixed windows, keyed by client IP):
   - Sign-in: 10 per 15 minutes.
@@ -49,14 +65,16 @@ The benchmark endpoint always uses the fixed seeded benchmark suite. No API acce
   - Forgot password: 5 per hour; reset password: 10 per hour.
   - Google callback: 30 per 15 minutes.
 
-  Hosted mode reserves these limits in the durable `request_budgets` table through `checkAndReserveBudgetBatch`, so one window applies across instances. If the store fails, authentication throttling fails closed with `503 AUTH_RATE_LIMIT_UNAVAILABLE` rather than falling back to per-instance counters. Local mode uses an in-memory store. Expired authentication rows are pruned best-effort (older than two hours); a `(scope_type, window_start)` index is recommended before high-volume use.
+  Hosted mode reserves these limits in the durable `request_budgets` table through `checkAndReserveBudgetBatch`, so one window applies across instances. If the store fails, authentication throttling fails closed with `503 AUTH_RATE_LIMIT_UNAVAILABLE` rather than falling back to per-instance counters. Local mode uses an in-memory store. Expired authentication rows are pruned best-effort (older than two hours); an index on `(scope_type, window_start)` is implemented in `request_budgets` for efficient bounded retention pruning and rate-limit lookups.
 
 ## Hosted (Vercel) deployment
 
 Set `LIMITSCOPE_ACCESS_MODE=hosted` and an exact HTTPS `APP_ORIGIN` with no
-path or trailing slash. `APP_ORIGIN` is required; `VERCEL_URL` is not used as a
-silent fallback. Add exact `ALLOWED_ORIGINS` when additional browser origins are
-needed. For every environment you deploy, set:
+path or trailing slash. In a Vercel Preview deployment only, an unset
+`APP_ORIGIN` resolves to the platform supplied `VERCEL_URL` after validating its
+`.vercel.app` hostname. Production and other hosted deployments still require an
+explicit `APP_ORIGIN`. Add exact `ALLOWED_ORIGINS` when additional browser origins
+are needed. For every environment you deploy, set:
 
 - `DATABASE_URL` — pooled runtime connection, `sslmode=verify-full` for Neon.
 - `DIRECT_URL` — direct connection used by Prisma migrate/status.
@@ -76,15 +94,17 @@ required migration set before non-health routes on a cold start and returns a
 sanitized `503` if the schema is not ready. Vercel supplies and overwrites
 `X-Forwarded-For`; the app trusts one hop.
 
-Set `APP_ORIGIN` for each preview or custom domain that must send working email
-links and OAuth callbacks. Deployments that share a single `APP_ORIGIN` will
-send links to that origin, not to the preview hostname.
+Set `APP_ORIGIN` for each custom domain that must send working email links and
+OAuth callbacks. Preview deployments without it use their own unique Vercel URL,
+which requires Vercel Authentication to access the resulting links. Deployments
+that share an explicit `APP_ORIGIN` send links to that origin.
 
 `.vercelignore` excludes `.env`, `.env.*` (except `.env.example`), and private
 key files from uploads. Treat that as defense-in-depth, not a substitute for
-keeping secrets in Vercel Project Settings. The general API limiter and
-concurrency gate remain per-instance; put global request/abuse limits at the
-platform edge. This document does not assert that any particular deployment is
+keeping secrets in Vercel Project Settings. Hosted general API request-rate
+windows are shared through PostgreSQL; the simultaneous expensive-operation
+gate remains per-instance. Add a fleet-wide concurrency control before relying
+on that cap globally. This document does not assert that any particular deployment is
 configured or verified.
 
 ## Outbound request guardrails & anti-DDoS
@@ -92,22 +112,43 @@ configured or verified.
 LimitScope provides authorized endpoint inspection with strict security guardrails:
 - **SSRF Prevention**: Strict HTTPS only. Resolves target hostname prior to TCP connection. Unconditionally blocks private IPv4 (RFC 1918), private IPv6 (RFC 4193), loopback (`127.0.0.0/8`, `::1`), link-local (`169.254.0.0/16`, `fe80::/10`), and cloud metadata (`169.254.169.254`, `metadata.google.internal`) IP addresses.
 - **DNS Rebinding Defense**: Connects to the resolved IP directly while preserving the SNI hostname, eliminating time-of-check to time-of-use DNS rebinding vulnerabilities.
+- **Outbound timeout**: Each inspection request's timeout includes DNS resolution and HTTPS transport. A DNS result arriving after the deadline cannot start a connection.
 - **Persistent Outbound Request Budgets**:
-  - Profile Limit: Maximum 5 requests / hour.
-  - Host Limit: Maximum 10 requests / hour.
-  - Global Limit: Maximum 30 requests / hour.
+  - Profile Limit: Maximum 30 requests / hour and 100 / day.
+  - Host Limit: Maximum 30 requests / hour and 100 / day.
+  - Global Limit: Maximum 60 requests / hour and 200 / day.
 - **Concurrency Guard**: Maximum 1 controlled observation run active globally.
+- **Hosted execution budget**: The Vercel API function is configured for 300 seconds. Observation schedules on Vercel are limited to 240 seconds of planned waits and request timeouts, leaving a 60-second margin for setup and persistence. A delayed run stops before starting another request when that margin is at risk. Hosted active inspection stays disabled by default and requires deployed timeout, lease, and persistence verification before enablement.
 - **Auto-Halt Circuit Breakers**: Observation runs halt immediately on HTTP 429, 401/403, quota exhaustion, or unexpected redirects.
 
 ## Local production-mode run
 
 Use a local PostgreSQL database. Copy `.env.example` to `.env`, replace
-placeholders, and leave `HOST=127.0.0.1`. Use a dedicated runtime role with only
-the `SELECT`/`INSERT`/`UPDATE` privileges the application needs on its run and
-authentication/session tables, plus `SELECT` on `_prisma_migrations`; it also
-needs to acquire a PostgreSQL advisory lock. Use a separate owner/migration role
-through `DIRECT_URL` when preparing schema. Do not grant the runtime role DDL.
-Local development may use the same URL for `DATABASE_URL` and `DIRECT_URL`.
+placeholders, and leave `HOST=127.0.0.1`. Use a dedicated runtime role. After
+each migration, the schema owner should review the required grants before
+deploying the application:
+
+```sql
+GRANT USAGE ON SCHEMA public TO limitscope_runtime;
+GRANT SELECT, INSERT, UPDATE ON users TO limitscope_runtime;
+GRANT SELECT, INSERT ON accounts, inspection_snapshots, client_policies TO limitscope_runtime;
+GRANT SELECT, INSERT, UPDATE, DELETE ON sessions, request_budgets TO limitscope_runtime;
+GRANT SELECT, INSERT, DELETE ON verification_tokens, password_reset_tokens,
+  api_profiles, api_observation_imports, simulation_runs, inference_runs,
+  experiment_results, benchmark_summaries TO limitscope_runtime;
+GRANT INSERT ON audit_events TO limitscope_runtime;
+GRANT SELECT ON _prisma_migrations TO limitscope_runtime;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO limitscope_runtime;
+```
+
+The runtime role needs advisory-lock access but no DDL, `TRUNCATE`, or broad
+table ownership. The `DELETE` grants cover token consumption, owner-initiated
+deletion, and ephemeral cleanup. Audit writes use Prisma `createMany()` so the
+role does not need `SELECT` on `audit_events`. A PostgreSQL 16 integration test
+checks auth, analysis, profile, import, policy, budget, lease and audit
+repository paths with these grants. Use a separate
+owner/migration role through `DIRECT_URL` when preparing schema. Local
+development may use the same URL for `DATABASE_URL` and `DIRECT_URL`.
 
 ```sh
 npm ci
@@ -125,8 +166,8 @@ examples use `sslmode=verify-full`. TLS certificate verification was validated a
 configuration logic, not against a remote provider. `ALLOWED_ORIGINS` may contain
 only exact loopback origins. `PORT` defaults to 3000, and `HOST` must remain
 loopback. Startup checks that PostgreSQL responds and that every required Prisma
-migration (`001_create_run_records`, `002_api_observations`, and
-`003_auth_and_platform`) has `finished_at` set and `rolled_back_at` null before
+migration (`001_create_run_records` through `006_lease_ownership`) has
+`finished_at` set and `rolled_back_at` null before
 it listens.
 
 The server uses Helmet, disables `X-Powered-By` and proxy trust, marks API
@@ -153,10 +194,32 @@ reviewed forward-fix migration, or restore the pre-deploy backup into a new
 database and switch `DATABASE_URL`/`DIRECT_URL` after verification. Test the
 rollback plan on a disposable database, not production.
 
-Back up with PostgreSQL's `pg_dump` to a protected location; restore into a
-separate database with `pg_restore`, verify migrations and record retrieval, then
-switch the application URL. Store backup encryption keys separately from the
-backup. Test recovery periodically. Rotate database credentials by
+Back up with PostgreSQL's custom archive format and restore into a new database.
+Use libpq environment/service settings and a protected password file so the
+credential is not in command arguments. Run as an operator role with backup and
+database-creation privileges, not the application runtime role:
+
+```sh
+umask 077
+backup_file=/protected/backups/limitscope-backup.dump
+pg_dump -Fc --no-owner --file "$backup_file"
+pg_restore --list "$backup_file" > "$backup_file.list"
+createdb limitscope_restore_review
+pg_restore --exit-on-error --no-owner --dbname limitscope_restore_review "$backup_file"
+```
+
+For this example, point libpq at the source for `pg_dump`, then at the intended
+restore server for `createdb` and `pg_restore`. Confirm `prisma migrate status`
+against the restored database, query known owner-scoped records and row counts,
+and exercise `/ready` with an isolated staging process pointed at the restore.
+Keep the original database intact. Only after verification should an operator
+switch `DATABASE_URL` and `DIRECT_URL` to the restored database and restart or
+redeploy the application. The previous URLs remain the rollback path until the
+new instance passes health, authentication, and representative analysis checks.
+Store backup encryption keys separately from the archive and test recovery
+periodically. A local PostgreSQL 16 drill restored all six migrations and the
+pre-backup marker while excluding a row written after the backup; hosted
+recovery timing and provider-specific behavior remain unverified. Rotate database credentials by
 creating/replacing the role credential, updating the secret source, restarting
 the process, verifying `/ready`, then revoking the old credential. Do not paste
 credentials into logs or frontend variables. Keep local `.env` files mode `0600`;
@@ -164,7 +227,24 @@ the repository's `.vercelignore` excludes them from Vercel uploads.
 
 ### Retention strategy
 
-There is no automatic backup, recovery, retention, or restore mechanism.
+There is no automatic backup or restore mechanism. User-owned analysis records,
+profiles, and imports are retained until their owner deletes them or an operator
+performs a separately reviewed archival run. Expired sessions and tokens, plus
+completed request-budget windows, can be pruned by the bounded operator command:
+
+```sh
+npm run retention:prune
+npm run retention:prune -- --apply
+```
+
+The first command reports eligible counts without deleting anything. The
+second deletes in batches of at most 500 rows per table, up to 20 batches per
+run. It targets verification and reset tokens seven days after expiry,
+sessions 30 days after expiry or revocation, and non-lease budget windows two
+days after their start. Active distributed lease rows are excluded even though
+their window starts at the Unix epoch. Review the preview and backup before
+running `--apply`; re-run the preview if the reported `remaining` counts are
+nonzero. No production schedule is configured for this command.
 Per-table row caps stop indefinite growth through the application, but row-count
 caps do not guarantee a precise disk quota because PostgreSQL indexes, row sizes,
 and table bloat vary. Monitor free disk space and database size.
@@ -180,8 +260,9 @@ A safe retention runbook is operator-led and reviewed before execution:
 4. Re-run `/ready` and representative reads after each batch.
 5. Record the change and keep the export until the review window closes.
 
-This repository does not ship that deletion job. Reaching a row cap requires
-operator-led export and a separately approved maintenance change.
+The ephemeral cleanup command does not remove user-owned records. Reaching a
+user-data row cap requires operator-led export and a separately reviewed
+maintenance change, or owner deletion through the API.
 
 ### Ownership backfill
 
@@ -236,9 +317,9 @@ npm run benchmark
 
 This configuration is not a claim of universal misuse prevention or globally
 complete limiter identification. Hosted mode adds HTTPS-only cookies, a shared
-authentication limiter, and trusted-proxy handling, but the general API limiter
-and concurrency gate are still per-instance; use platform edge controls for
-global abuse limits.
+authentication and general API rate limiters, and trusted-proxy handling. The
+simultaneous expensive-operation gate remains per-instance; verify fleet-wide
+concurrency enforcement before treating it as a global cap.
 
 No deployment, real SMTP delivery, Google OAuth round trip, Neon/Vercel
 integration, custom-domain behavior, or production database behavior was

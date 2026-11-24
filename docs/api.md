@@ -1,6 +1,6 @@
 # Version 1 API
 
-The API runs at `/api/v1`. It accepts JSON only. Responses that create records return a stable UUID and UTC creation timestamp. Every successful computation that is persisted fails with `503 DATABASE_UNAVAILABLE` if its write fails; the API does not return a success response for an unpersisted result.
+The API runs at `/api/v1`. It accepts JSON only. Analysis and profile routes require an authenticated session; cookie-authenticated writes also require the CSRF token. Analysis records are accessible only to their owner. Responses that create records return a stable UUID and UTC creation timestamp. Every successful computation that is persisted fails with `503 DATABASE_UNAVAILABLE` if its write fails; the API does not return a success response for an unpersisted result.
 
 ## Limits
 
@@ -16,8 +16,12 @@ The API runs at `/api/v1`. It accepts JSON only. Responses that create records r
 | Concurrent expensive operations per process | 2 |
 | Persisted simulations, inference results, experiments | 1,000 rows per table |
 | Persisted benchmark summaries | 250 rows |
+| Per account: simulations, inference results, experiments | 100 rows per table |
+| Per account: benchmark summaries | 25 rows |
 
 Invalid or excessive requests are rejected before invoking the expensive domain operation; inputs are never silently truncated. Simulation uses the Phase 2 trace schema and accepts its documented workload and optional noise fields. Model parameter keys are exact: fixed-window/sliding-log/sliding-counter use `{ "limit": 2, "windowMs": 100 }`; token-bucket uses `{ "capacity": 2, "refillRatePerSecond": 7 }`; leaky-bucket uses `{ "maxQueueSize": 2, "leakRatePerSecond": 7 }`.
+
+Owners can reclaim capacity by deleting their records using `DELETE /simulations/:id`, `/inference/:id`, `/experiments/:id`, or `/benchmarks/:id`. These return `204` on deletion and `404` for missing or other users' records. Cookie-authenticated deletion requires CSRF protection. Retention is user-controlled; records are not automatically expired.
 
 ## Routes
 
@@ -29,7 +33,7 @@ Returns `{ "status": "ok" }`. This is process liveness, not a database readiness
 
 Returns `{ "status": "ready" }` only when PostgreSQL responds and all required
 Prisma migrations (`001_create_run_records`, `002_api_observations`,
-`003_auth_and_platform`) are finished and not rolled back. Otherwise it returns a
+`003_auth_and_platform`, `004_analysis_ownership`, `005_session_activity`, `006_lease_ownership`) are finished and not rolled back. Otherwise it returns a
 sanitized `503 DATABASE_UNAVAILABLE` error. Startup performs the same check before
 opening the listener.
 
@@ -66,9 +70,9 @@ Example request:
       "noise": { "enabled": false, "rate": 0, "seed": null, "alteredObservations": 0 }
     },
     "observations": [
-      { "requestId": "request-1", "timestampMs": 0, "accepted": true },
-      { "requestId": "request-2", "timestampMs": 0, "accepted": false },
-      { "requestId": "request-3", "timestampMs": 0, "accepted": false }
+      { "requestId": "request-000001", "timestampMs": 0, "accepted": true },
+      { "requestId": "request-000002", "timestampMs": 0, "accepted": false },
+      { "requestId": "request-000003", "timestampMs": 0, "accepted": false }
     ]
   },
   "searchSpace": { "fixed-window": { "limit": [1, 2], "windowMs": [100] } }
@@ -83,7 +87,7 @@ Provide `trace` and exactly one of `searchSpace` or `inferenceResult`; `options`
 
 ```json
 {
-  "trace": { "schemaVersion": 1, "metadata": { "requestCount": 1, "durationMs": 0, "seed": null, "workload": { "type": "burst" }, "noise": { "enabled": false, "rate": 0, "seed": null, "alteredObservations": 0 } }, "observations": [{ "requestId": "request-1", "timestampMs": 0, "accepted": true }] },
+  "trace": { "schemaVersion": 1, "metadata": { "requestCount": 1, "durationMs": 0, "seed": null, "workload": { "type": "burst" }, "noise": { "enabled": false, "rate": 0, "seed": null, "alteredObservations": 0 } }, "observations": [{ "requestId": "request-000001", "timestampMs": 0, "accepted": true }] },
   "searchSpace": { "fixed-window": { "limit": [1, 2], "windowMs": [100] } },
   "options": { "requestsPerSchedule": 3 }
 }
@@ -119,14 +123,17 @@ token, provider response, or credentials.
 ### Phase 8 Inspection & Outbound Safety Endpoints
 
 - `POST /api-profiles/:id/inspect`: Performs a one-shot read-only HTTPS request to extract authoritative rate-limit headers (`ratelimit-*`, `retry-after`). Requires operator authorization acknowledgment (`authAck: true`). Enforces SSRF guard and budget limits.
-- `POST /api-profiles/:id/observe`: Performs a bounded controlled observation run (2 to 25 requests, minimum 2000ms inter-arrival). Halts immediately on 429, quota exhaustion, or authorization errors.
+- `POST /api-profiles/:id/observe`: Performs a bounded controlled observation run (integer `requestCount` from 2 to 25; integer `interArrivalMs` from 2000 to 60000). Requires `authAck: true` on each call. Halts on 429, quota exhaustion, or indeterminate responses. On Vercel, the worst-case request timeouts plus scheduled waits must fit within 240 seconds (`OBSERVATION_SCHEDULE_TOO_LONG`, 422); a delayed run can stop early and save its partial observations before the execution deadline.
 - `GET /api-profiles/:id/inspections`: Returns historical inspection snapshots with extracted limits and duration.
+- `DELETE /observation-imports/:id`: Deletes a saved import owned through the caller's profile; returns 204, or 404 when missing or owned by another account. Deleting an import frees its quota slot.
 
 ### Phase 8 Client Policy Advisor & Policy Simulation
 
-- `POST /api-profiles/:id/policy`: Generates algorithm-aware client recommendations (safe request budget, suggested pacing interval, cooldown delay, in-flight concurrency) based on inferred limiter models. Returns JSON, Markdown report, and copyable JS client middleware.
+- `POST /api-profiles/:id/policy`: Generates client recommendations. Send `{}` for header-based or generic guidance, or `{"inferenceId":"<uuid>","importId":"<uuid>"}` to use a saved inference. The import must belong to the selected profile and its observable trace must match the inference. Raw `inferenceResult` payloads are no longer accepted; callers must save the import and inference and provide their IDs. Returns JSON, Markdown, and copyable JavaScript.
+  When inference has tied-best candidates, the advisor reports the smallest conservative capacity across them, uses the slowest derived pacing interval, and limits suggested concurrency to one. The capacity unit is candidate-dependent; it is not a guarantee about the provider's actual limiter. Generated queue recommendations never exceed 1,000 requests and concurrency never exceeds five. If an inferred interval or cooldown cannot be represented safely by the generated timer arithmetic, policy generation returns 422 instead of saving a malformed policy.
+  The exported JavaScript helper retries only GET/HEAD. It honors a finite `Retry-After` up to one day; a longer or unrepresentable value halts that client instance, returns the current 429, rejects queued requests, and rejects new requests until the caller reviews the provider's rule and creates a new instance. This avoids silently retrying early or waiting forever.
 - `GET /api-profiles/:id/policy`: Retrieves the saved client policy for an API profile.
-- `POST /api-profiles/:id/simulate-policy`: Simulates a virtual workload comparing unpaced bursts against the recommended client pacing policy using a discrete-event virtual clock.
+- `POST /api-profiles/:id/simulate-policy`: Simulates a virtual workload comparing unpaced bursts against the recommended client pacing policy using a discrete-event virtual clock. Send an object with optional `model`, `parameters`, `policy`, and `workload`; `{}` uses defaults. `workload` accepts only `count` (integer 1–100) and `arrivalPattern` (`burst_then_steady`); the unpaced pattern is fixed. `policy.suggestedIntervalMs.value` must be a positive finite number, and the paced duration cannot exceed 86,400,000 ms. Invalid values return 422.
 - `POST /api-profiles/compare`: Generates side-by-side comparison of 2 registered API profiles (endpoints, reported limits, observation counts, and recommended policies).
 
 ## Errors
@@ -152,7 +159,12 @@ Prisma migrations in `prisma/migrations/` are authoritative and are recorded in
 `_prisma_migrations`. `001_create_run_records` creates the run/result and
 benchmark tables; `002_api_observations` adds API profiles, imported
 observations, inspections, policies, and budgets; `003_auth_and_platform` adds
-users, sessions, tokens, audit events, and nullable ownership columns. Apply and
+users, sessions, tokens, audit events, and nullable ownership columns.
+`004_analysis_ownership` attaches new analysis records to their owner. Existing
+ownerless analysis rows are retained but inaccessible through the API; an
+operator must determine provenance before any deliberate reassignment. `005_session_activity`
+tracks session activity for idle expiry without extending existing sessions at migration.
+`006_lease_ownership` adds owner tokens to outbound concurrency leases; old leases expire during upgrade. Apply and
 verify with `npx prisma migrate deploy` and `npx prisma migrate status`.
 
 The legacy `schema_migrations` SQL runner is retired and fails with a Prisma

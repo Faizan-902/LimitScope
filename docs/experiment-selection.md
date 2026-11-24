@@ -39,7 +39,7 @@ It ranges from 0 (all candidates predict the same sequence) to 1 (every pair is 
 
 ## Resource limits
 
-`EXPERIMENT_LIMITS` defines hard caps: 50 candidate configurations, 40 generated schedules, 20 requests per schedule, 100,000 total candidate-request replays, and a maximum 24-hour virtual horizon. Options can lower these limits but cannot raise them. The selector preflights candidate, schedule, request, and replay work before inference/replay and rejects excess rather than truncating. Work is bounded by candidate-history replays plus, for each schedule and candidate, replaying the observed history and the proposed timestamps. Thus the conservative work bound is `C × N + Σ(C × (N + Rᵢ))`, where `N` is observed history length and `Rᵢ` is a proposed schedule length. Actual reported work uses only plausible candidates after inference.
+`EXPERIMENT_LIMITS` defines hard caps: 50 candidate configurations, 40 generated schedules, 20 requests per schedule, 100,000 total candidate-request replays, and a maximum 24-hour virtual horizon. Options can lower these limits but cannot raise them. The selector preflights candidate and trace work before ranking, then builds schedules for plausible candidates and checks the remaining replay work before evaluating them. It rejects excess rather than truncating. Work is bounded by candidate-history replays plus, for each schedule and candidate, replaying the observed history and the proposed timestamps. Thus the conservative work bound is `C × N + Σ(C × (N + Rᵢ))`, where `N` is observed history length and `Rᵢ` is a proposed schedule length. Actual reported work uses only plausible candidates after inference.
 
 ## Reproducible benchmark
 

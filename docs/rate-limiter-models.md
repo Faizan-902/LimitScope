@@ -18,7 +18,7 @@ const decision = limiter.process(clock.now());
 
 Each limiter exposes `process(timestampMs)`. Timestamps must be finite, non-negative, and monotonic for that instance; repeated timestamps are allowed and processed sequentially in call order. Invalid values and backwards movement throw `RangeError` without processing a request. A decision contains `model`, `timestampMs`, `accepted`, and `reason`, plus model-specific metadata. Each created instance has independent state.
 
-The factory model names are `fixed-window`, `sliding-log`, `sliding-counter`, `token-bucket`, and `leaky-bucket`. Counts and queue sizes must be positive safe integers. Windows, capacities, and rates must be positive finite numbers. The token bucket capacity may be fractional; it only admits a request when at least one token is available.
+The factory model names are `fixed-window`, `sliding-log`, `sliding-counter`, `token-bucket`, and `leaky-bucket`. Counts and queue sizes must be positive safe integers. Windows, capacities, and rates must be positive finite numbers; token-bucket capacity also cannot exceed `Number.MAX_SAFE_INTEGER`. The token bucket capacity may be fractional; it only admits a request when at least one token is available.
 
 ## Fixed window
 
@@ -42,7 +42,7 @@ Windows are epoch-aligned. For each request it calculates `currentWindowCount + 
 
 Parameters: `{ capacity, refillRatePerSecond }`.
 
-The bucket starts full. On each request, it refills continuously by elapsed virtual milliseconds times the per-second rate divided by 1000, capped at capacity. If at least one token is available, the request is accepted and consumes one token. A small machine-epsilon tolerance handles floating-point rounding at a theoretical one-token boundary; subtraction is clamped at zero and refill is capped, so reported tokens do not exceed capacity. Decisions report remaining tokens and capacity.
+The bucket starts full. Capacity may be fractional but cannot exceed JavaScript's largest safe integer; above that value, subtracting one token may leave the stored balance unchanged. On each request, it refills continuously by elapsed virtual milliseconds times the per-second rate divided by 1000, capped at capacity. If at least one token is available, the request is accepted and consumes one token. A small machine-epsilon tolerance based on the current balance handles rounding at a theoretical one-token boundary; subtraction is clamped at zero and refill is capped, so reported tokens do not exceed capacity. Decisions report remaining tokens and capacity.
 
 ## Leaky bucket
 

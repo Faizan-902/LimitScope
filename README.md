@@ -4,7 +4,7 @@
 
 LimitScope is a simulation-first rate-limit analysis project for developers who need to understand throttling from observable request outcomes. It replays a trace against a finite set of candidate algorithms and parameters, shows which candidates fit, and makes uncertainty visible when more than one explanation produces the same observations.
 
-> **Project status:** An experimental project under active development, not production-ready. The [production-readiness audit](docs/audits/production-readiness-audit.md) documents known security, correctness, and operational issues. Do not rely on generated client policies or enable active inspection in production until the relevant findings are resolved and verified.
+> **Project status:** An experimental project under active development, not production-ready. The [production-readiness audit](docs/audits/production-readiness-audit.md) tracks implemented fixes and verification gaps. Treat generated policies as suggestions based on the supplied evidence. Keep hosted active inspection disabled until staging safety checks pass.
 
 ## Why LimitScope?
 
@@ -19,8 +19,8 @@ For example, if a trace contains a burst followed by a pause, several rate-limit
 - **Compare candidates:** replay observations across a caller-defined parameter grid and rank candidates by agreement with the observed outcomes.
 - **Explain ambiguity:** show tied models, tied parameter configurations, and candidates with identical prediction sequences.
 - **Select simulated experiments:** compare bounded follow-up schedules by the candidate pairs they may distinguish. This step sends no network traffic.
-- **Explore client policies:** generate pacing and cooldown suggestions and compare a paced workload with an unpaced workload in virtual time. Known correctness issues are listed in the audit.
-- **Inspect an authorized API optionally:** send a bounded one-shot request or controlled observation run only when explicitly enabled. This feature is disabled by default, including an additional hosted-mode gate, and has known safety issues; see the audit before use.
+- **Explore client policies:** generate pacing and cooldown suggestions and compare a paced workload with an unpaced workload in virtual time. These are simulation results, not guarantees about a provider's limiter.
+- **Inspect an authorized API optionally:** send a bounded one-shot request or controlled observation run only when explicitly enabled and acknowledged. This feature is disabled by default, including an additional hosted-mode gate; see the audit before use.
 - **Use a web dashboard:** React workspaces connect to an Express API backed by PostgreSQL, with account and profile support.
 
 ## How the analysis works
@@ -50,7 +50,7 @@ npm ci
 cp .env.example .env
 ```
 
-Create a local PostgreSQL database and role, then edit `.env` and set `DATABASE_URL` and `DIRECT_URL` to that database. The example file contains placeholders; do not commit real credentials. The repository is private, so cloning requires access.
+Create a local PostgreSQL database and role, then edit `.env` and set `DATABASE_URL` and `DIRECT_URL` to that database. The example file contains placeholders; do not commit real credentials.
 
 ### 2. Set up the database and start the API
 
@@ -75,34 +75,22 @@ Open [http://127.0.0.1:5173](http://127.0.0.1:5173). Do not open `src/client/ind
 
 ### Try a simulation
 
-Open **Simulation**, choose a model and workload, then select **Generate trace**. Open **Inference** to compare that trace against candidate models. You can also register a profile and import existing observations through **API observations**; account sign-in is required for profiles and imports.
-
-For a quick API check while the server is running:
-
-```sh
-curl -X POST http://127.0.0.1:3000/api/v1/simulations \
-  -H 'Content-Type: application/json' \
-  -d '{
-    "model": "fixed-window",
-    "parameters": { "limit": 2, "windowMs": 1000 },
-    "requestCount": 4,
-    "durationMs": 1500,
-    "workload": { "type": "sequential", "interArrivalMs": 500 }
-  }'
-```
+Sign in, open **Simulation**, choose a model and workload, then select **Generate trace**. Open **Inference** to compare that trace against candidate models. You can also register a profile and import existing observations through **API observations**. Analysis records, profiles, and imports require an account and are scoped to that account.
 
 The response contains a saved run ID, its configuration, and an observable trace. For request and response schemas, see the [API documentation](docs/api.md).
 
 ## Safety and scope
 
-Use observations and active inspection only for systems you are authorized to test. Simulations and experiment selection run locally without contacting a target. Active inspection is a separate opt-in workflow, disabled by default; hosted mode requires a second explicit enablement flag. The implementation applies request budgets and destination checks, but the audit identifies gaps that must be addressed before enabling it for production use.
+Use observations and active inspection only for systems you are authorized to test. Simulations and experiment selection run without contacting a target. Active inspection is a separate opt-in workflow, disabled by default; hosted mode requires a second explicit enablement flag. The implementation applies request budgets and destination checks, and its deployed behavior still needs staging verification.
 
-Hosted mode requires an exact HTTPS `APP_ORIGIN`, PostgreSQL and SMTP configuration, and deployment-level abuse controls. General API limits are per instance. Review [security and operations](docs/security-and-operations.md) and the [audit](docs/audits/production-readiness-audit.md) before any remote deployment.
+Hosted mode requires an exact HTTPS `APP_ORIGIN` (or a validated Vercel Preview URL), PostgreSQL and SMTP configuration. General and authentication request-rate windows use shared PostgreSQL counters; the simultaneous expensive-operation cap remains per instance. Review [security and operations](docs/security-and-operations.md) and the [audit](docs/audits/production-readiness-audit.md) before any remote deployment.
 
 ## Development and verification
 
 ```sh
 npm test
+npm run test:integration
+npm run test:e2e
 npm run test:frontend
 npm run lint
 npm run build
@@ -117,7 +105,10 @@ DATABASE_URL='postgresql://…/limitscope_test' \
 DIRECT_URL='postgresql://…/limitscope_test' \
 npx prisma migrate deploy
 LIMITSCOPE_TEST_DATABASE_URL='postgresql://…/limitscope_test' npm test
+LIMITSCOPE_TEST_DATABASE_URL='postgresql://…/limitscope_test' npm run test:integration
 ```
+
+Set both `DATABASE_URL` and `DIRECT_URL` for Prisma migrations. They may otherwise point to a different database from `.env`. The E2E suite uses local mocks and does not contact registered API targets.
 
 The benchmark uses 11 fixed synthetic trials and reports ambiguity as well as whether the true model appears among tied-best candidates. Its results describe those fixtures, not accuracy across real-world APIs. See [benchmark methodology](docs/experiment-selection.md#reproducible-benchmark).
 

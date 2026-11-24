@@ -15,7 +15,7 @@ LimitScope is intended to reason about **predefined simulations**. The applicati
 - Add explicit input-size, step-count, and execution-time limits when simulation features are implemented.
 - Apply outbound network restrictions in deployment and CI environments where supported.
 
-These are enforced in the simulation and API code where possible, not a claim that misuse is completely prevented. The simulation modules contain no network imports and accept only numeric configuration and timestamps; they do not accept targets, URLs, or executable input. Trace generation bounds each trace to 10,000 requests and one simulated day, and bounds configured observation noise at 25%.
+These are enforced in the simulation and API code where possible, not a claim that misuse is completely prevented. The simulation modules contain no network imports and accept only numeric configuration and timestamps; they do not accept targets, URLs, or executable input. The simulation engine bounds generated traces to 10,000 requests and one simulated day, and bounds configured observation noise at 25%; the API has a stricter 2,000-request limit per call.
 
 ## API and process enforcement
 
@@ -38,15 +38,18 @@ arbitrary third-party systems. Hosted mode requires exact HTTPS origins and
 complete SMTP configuration at startup. Per-peer API and expensive-operation
 limits, a process-wide concurrent-work cap, JSON request limits, algorithm
 bounds, and persisted-record caps are enforced in code. General rate-limit
-counters remain per-instance; hosted deployments need platform edge controls for
-global limits. No deployment-level outbound firewall is configured; CI and
+counters are shared through PostgreSQL in hosted mode and remain per-instance
+locally. The simultaneous expensive-operation cap is per-instance, so hosted
+deployments still need fleet-wide concurrency control. No deployment-level outbound firewall is configured; CI and
 package tooling require network access. The project does not claim complete
 misuse prevention.
 
 API profile URLs are accepted as descriptive metadata or authorized targets. For active inspection, LimitScope enforces strict SSRF protections and Anti-DDoS safety controls:
 - **SSRF Prevention**: All outbound inspection requests are strictly HTTPS only. Hostnames are resolved to IP addresses prior to connecting; connections to loopback (`127.0.0.0/8`, `::1`), private ranges (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`), link-local (`169.254.0.0/16`, `fe80::/10`), and cloud metadata services (`169.254.169.254`, `metadata.google.internal`) are unconditionally rejected.
 - **DNS Rebinding Mitigation**: Outbound TCP/TLS connections are pinned to the verified safe IP address using custom Node.js `https.request` host/servername mapping, eliminating time-of-check to time-of-use (TOCTOU) DNS rebinding attacks.
-- **Anti-DDoS Outbound Budgets**: Outbound requests are governed by persistent atomic request counters: Max 5 req/hour per profile, Max 10 req/hour per host, and Max 30 req/hour globally. Active observation runs are limited to a maximum concurrency of 1 globally.
+- **Inspection Timeout**: The per-request timeout covers DNS resolution and HTTPS transport together. If DNS resolution exceeds the deadline, no connection starts, even if the resolver later returns.
+- **Outbound Budgets**: Atomic reservations limit each profile and host to 30 requests/hour and 100/day, and the application overall to 60/hour and 200/day. Each job acquires a concurrency slot before reserving quota; a denied slot consumes no outbound budget. One-shot inspection reserves 1 request; a controlled run reserves its full count before sending traffic. Durable leases allow at most one outbound job and one observation run across instances.
+- **Lease-Loss Stop**: A controlled run checks its lease before each request. If renewal fails after observations were collected, it sends no further request and saves only the partial trace with a stop reason. A failure before the first request returns an error without storing an empty trace. Trace timestamps measure request starts after the lease check, relative to the first request.
 - **Operator Authorization**: Active inspection and controlled observation require explicit operator authorization acknowledgement (`authAck: true`) on every call.
 - **Zero Aggressive Probing**: One-shot inspection sends exactly 1 read-only request. Observation runs are bounded to 2-25 requests with a mandatory 2000ms minimum inter-arrival delay. Runs halt immediately upon receiving HTTP 429, 401/403 errors, quota exhaustion, or unexpected redirects.
 
