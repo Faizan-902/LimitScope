@@ -148,7 +148,9 @@ export default function OverviewPage({
         <div className="status-item">
           <span className="status-label">Database Persistence:</span>
           <span className={`status-val ${connection.ready ? 'text-success' : 'text-warn'}`}>
-            {connection.ready ? '● PostgreSQL / Prisma Connected' : '○ Checking / Standby'}
+            {connection.ready ? '● PostgreSQL / Prisma Connected'
+              : connection.state === 'checking' ? '○ Checking database'
+                : connection.state === 'offline' ? '○ Database status unavailable' : '○ Database unavailable'}
           </span>
         </div>
 

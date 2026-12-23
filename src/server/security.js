@@ -1,6 +1,8 @@
+import { isIP } from 'node:net';
 import { ApiError } from './errors.js';
 
 const EXPENSIVE_PATHS = new Set(['/simulations', '/inference', '/experiments', '/benchmarks']);
+const EXPENSIVE_PROFILE_PATH = /^\/api-profiles\/[^/]+\/(imports|import-preview|policy|simulate-policy)$/;
 
 export function createFixedWindowLimiter({ maxRequests, windowMs, maxClients, now }) {
   const clients = new Map();
@@ -32,8 +34,22 @@ export function createFixedWindowLimiter({ maxRequests, windowMs, maxClients, no
 // Express with `trust proxy = 1` therefore reads that single, proxy-controlled
 // hop. In local mode proxy trust is disabled and `request.ip` is the socket
 // address, so a forged X-Forwarded-For header is ignored.
+function normalizeClientIp(address) {
+  if (typeof address !== 'string' || address.includes('%')) return null;
+  const family = isIP(address);
+  if (family === 4) return address;
+  if (family !== 6) return null;
+  const canonical = new URL(`http://[${address}]`).hostname.slice(1, -1);
+  const mapped = /^::ffff:([0-9a-f]+):([0-9a-f]+)$/.exec(canonical);
+  if (!mapped) return canonical;
+  const high = parseInt(mapped[1], 16);
+  const low = parseInt(mapped[2], 16);
+  return [high >> 8, high & 255, low >> 8, low & 255].join('.');
+}
+
 export function resolveClientIp(request) {
-  return (request?.app?.get('trust proxy') && request.ip) ? request.ip : (request?.socket?.remoteAddress ?? 'unknown');
+  const trusted = request?.app?.get('trust proxy');
+  return (trusted && normalizeClientIp(request.ip)) || normalizeClientIp(request?.socket?.remoteAddress) || 'unknown';
 }
 
 export function createRequestGuards({
@@ -79,7 +95,9 @@ export function createRequestGuards({
   };
 
   const expensiveMiddleware = async (request, response, next) => {
-    if (request.method !== 'POST' || (!EXPENSIVE_PATHS.has(request.path) && !/^\/api-profiles\/[0-9a-f-]+\/imports$/i.test(request.path))) return next();
+    if (request.method !== 'POST') return next();
+    const path = request.path.toLowerCase().replace(/\/+$/, '');
+    if (!EXPENSIVE_PATHS.has(path) && !EXPENSIVE_PROFILE_PATH.test(path)) return next();
     try {
       const result = await consume(request, 'expensive', expensive, expensiveLimit);
       if (applyRateLimit(response, result, 'simulation and analysis operations')) return;

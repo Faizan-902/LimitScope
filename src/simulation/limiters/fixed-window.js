@@ -15,8 +15,8 @@ export class FixedWindowLimiter extends BaseLimiter {
 
   _evaluate(timestampMs) {
     const nextWindowIndex = Math.floor(timestampMs / this.parameters.windowMs);
-    if (!Number.isFinite(nextWindowIndex)) {
-      throw new RangeError('timestampMs and windowMs produce a non-finite window index');
+    if (!Number.isSafeInteger(nextWindowIndex)) {
+      throw new RangeError('timestampMs and windowMs produce an unsafe window index');
     }
     if (nextWindowIndex !== this.windowIndex) {
       this.windowIndex = nextWindowIndex;

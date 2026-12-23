@@ -1,7 +1,9 @@
+import { useId } from 'react';
 import { EmptyState, SectionHeading } from './Notice.jsx';
 import { formatNumber } from '../data/models.js';
 
 export function TraceTimeline({ observations }) {
+  const id = useId();
   if (!observations?.length) return null;
   const width = 720;
   const margin = 14;
@@ -9,9 +11,9 @@ export function TraceTimeline({ observations }) {
   const step = observations.length > 1 ? plotWidth / (observations.length - 1) : 0;
   return (
     <div className="timeline-wrap">
-      <svg className="trace-timeline" viewBox={`0 0 ${width} 76`} role="img" aria-labelledby="timeline-title timeline-description">
-        <title id="timeline-title">Request outcome sequence</title>
-        <desc id="timeline-description">Requests are shown in trace order. Accepted requests sit on the upper line; rejected requests sit on the lower line. Read timestamps in the table below.</desc>
+      <svg className="trace-timeline" viewBox={`0 0 ${width} 76`} role="img" aria-labelledby={`${id}-title`} aria-describedby={`${id}-description`}>
+        <title id={`${id}-title`}>Request outcome sequence</title>
+        <desc id={`${id}-description`}>Requests are shown in trace order. Accepted requests sit on the upper line; rejected requests sit on the lower line. Read timestamps in the table below.</desc>
         <line x1={margin} x2={width - margin} y1="23" y2="23" className="timeline-guide" />
         <line x1={margin} x2={width - margin} y1="53" y2="53" className="timeline-guide" />
         <text x="14" y="17" className="timeline-label">ACCEPTED</text>

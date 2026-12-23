@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { api } from '../api/client.js';
 import { BrandLogo } from '../components/BrandLogo.jsx';
 
-export default function AuthPage({ initialMode = 'signin', onAuthSuccess, onCancel }) {
+export default function AuthPage({ initialMode = 'signin', onAuthSuccess, onEmailVerified, onCancel }) {
   const [mode, setMode] = useState(initialMode); // 'signin', 'signup', 'forgot', 'reset', 'verify'
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -98,7 +98,7 @@ export default function AuthPage({ initialMode = 'signin', onAuthSuccess, onCanc
       if (mode === 'signup') {
         const res = await api.signup({ email, password });
         setMessage({ type: 'success', text: 'Account created! Please check your email for a verification link.' });
-        if (onAuthSuccess) onAuthSuccess(res.user);
+        onAuthSuccess?.(res.user, { verificationPending: true });
       } else if (mode === 'signin') {
         const res = await api.signin({ email, password });
         if (onAuthSuccess) onAuthSuccess(res.user);
@@ -115,6 +115,7 @@ export default function AuthPage({ initialMode = 'signin', onAuthSuccess, onCanc
         setToken('');
         setMessage({ type: 'success', text: res.message });
         setMode('signin');
+        onEmailVerified?.();
       }
     } catch (err) {
       setMessage({ type: 'error', text: err.message });
@@ -237,7 +238,8 @@ export default function AuthPage({ initialMode = 'signin', onAuthSuccess, onCanc
                 type={showPassword ? 'text' : 'password'}
                 required
                 minLength={8}
-                autoComplete={mode === 'signup' ? 'new-password' : 'current-password'}
+                maxLength={128}
+                autoComplete={mode === 'signin' ? 'current-password' : 'new-password'}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="At least 8 characters"

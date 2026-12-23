@@ -21,15 +21,10 @@ export function createMemoryRateLimitStore({ now = Date.now, maxClients = 4096 }
 }
 
 // Durable fixed-window limiter built on the existing RequestBudget table. The
-// reservation is transactional and advisory-locked, so every instance (and
-// every concurrent request) observes the same counter.
+// single-window reservation updates one row atomically across all instances.
 export function createSharedRateLimitStore({
   repository,
   now = Date.now,
-  pruneIntervalMs = 60 * 60 * 1000,
-  // Auth windows are at most one hour; two hours keeps a boundary margin
-  // without letting an attack with many source addresses grow the table.
-  retentionMs = 2 * 60 * 60 * 1000,
   scopeType = AUTH_RATE_LIMIT_SCOPE,
 } = {}) {
   if (!repository || typeof repository.checkAndReserveBudgetBatch !== 'function') {
@@ -39,24 +34,6 @@ export function createSharedRateLimitStore({
         throw new Error('Shared rate limit store is unavailable');
       },
     });
-  }
-
-  let lastPruneAt = 0;
-  let pruneInFlight = false;
-
-  function pruneExpiredWindows(timestamp) {
-    if (timestamp - lastPruneAt < pruneIntervalMs) return;
-    // Do not consume the interval if another prune is still running or the
-    // repository cannot prune; otherwise a skipped prune delays the next try.
-    if (pruneInFlight || typeof repository.pruneRequestBudgets !== 'function') return;
-    lastPruneAt = timestamp;
-    pruneInFlight = true;
-    Promise.resolve()
-      .then(() => repository.pruneRequestBudgets({ scopeType, before: new Date(timestamp - retentionMs) }))
-      .catch(() => {})
-      .finally(() => {
-        pruneInFlight = false;
-      });
   }
 
   return Object.freeze({
@@ -73,7 +50,6 @@ export function createSharedRateLimitStore({
           limit,
         },
       ], 1);
-      pruneExpiredWindows(timestamp);
       return {
         allowed: result?.allowed === true,
         limit,

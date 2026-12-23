@@ -639,8 +639,8 @@ describe('Tier 1: Feature Coverage Suite (F1-F9)', () => {
       assert.equal(res.status, 429);
       assert.equal(client.halted, true);
 
-      await assert.rejects(p2, /Retry-After exceeds one day/i);
-      await assert.rejects(client.request('/after-halt'), /Rate-limited client is halted/i);
+      await assert.rejects(p2, /exceeds the retry delay limit/i);
+      await assert.rejects(client.request('/after-halt'), /exceeds the retry delay limit/i);
     });
   });
 
@@ -788,6 +788,9 @@ describe('Tier 1: Feature Coverage Suite (F1-F9)', () => {
 
       assert.ok(policy.markdownReport.includes('LimitScope Client Policy Advisory Report'));
       assert.ok(policy.markdownReport.includes('Safe Request Budget'));
+      const generatedAt = policy.exportJson.generatedAt;
+      assert.equal(new Date(generatedAt).toISOString(), generatedAt);
+      assert.ok(policy.markdownReport.includes(generatedAt));
       assert.ok(policy.clientCodeSnippet.includes('RateLimitedApiClient'));
     });
 
@@ -1220,14 +1223,15 @@ describe('Tier 1: Feature Coverage Suite (F1-F9)', () => {
         const profRes = await harness.request('/api-profiles', {
           method: 'POST',
           body: { name: 'Disabled Inspection API', baseUrl: 'https://api.example.test' },
-          headers: authUser.authHeaders,
+          headers: secondaryUser.authHeaders,
         });
+        assert.equal(profRes.status, 201);
         const profileId = profRes.data.id;
 
         const inspectRes = await harness.request(`/api-profiles/${profileId}/inspect`, {
           method: 'POST',
           body: { authAck: true },
-          headers: authUser.authHeaders,
+          headers: secondaryUser.authHeaders,
         });
         assert.equal(inspectRes.status, 403);
         assert.equal(inspectRes.data.error.code, 'OUTBOUND_INSPECTION_DISABLED');

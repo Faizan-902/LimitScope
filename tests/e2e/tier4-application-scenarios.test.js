@@ -436,7 +436,7 @@ describe('Tier 4: Synthetic Application Workflow Suite', () => {
         assert.equal(client.halted, true);
         await assert.rejects(
           client.request('/after-destroy'),
-          /Rate-limited client is halted/i
+          /Client destroyed/i
         );
       } finally {
         await new Promise((resolve, reject) => mockServer.close((err) => (err ? reject(err) : resolve())));

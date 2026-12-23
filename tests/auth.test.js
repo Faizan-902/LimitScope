@@ -53,12 +53,13 @@ test('active PostgreSQL sessions refresh idle activity without extending absolut
   }
 });
 
-async function withAuthServer(repository, run, { rateLimitStore, emailService } = {}) {
+async function withAuthServer(repository, run, { rateLimitStore, emailService, scheduleAuthEmail } = {}) {
   const authMiddleware = createAuthMiddleware(repository, rateLimitStore ? { rateLimitStore } : {});
   const router = createAuthRouter({
     repository,
     authMiddleware,
     ...(emailService ? { emailService } : {}),
+    scheduleAuthEmail,
   });
 
   const app = express();
@@ -88,6 +89,243 @@ async function withAuthServer(repository, run, { rateLimitStore, emailService } 
   }
 }
 
+test('concurrent signups return one success and one account conflict', async (t) => {
+  if (!requireTestDatabase(t)) return;
+  const prisma = getPrismaClient();
+  const repository = createRepositories(prisma);
+  const email = `signup-race-${randomUUID()}@example.test`;
+  const { promise: bothRead, resolve } = Promise.withResolvers();
+  let lookups = 0;
+  const concurrent = {
+    ...repository,
+    async findUserByEmail(value) {
+      const user = await repository.findUserByEmail(value);
+      if (++lookups === 2) resolve();
+      await bothRead;
+      return user;
+    },
+  };
+  try {
+    await withAuthServer(concurrent, async (base) => {
+      const post = (password) => fetch(`${base}/auth/signup`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ email, password }),
+        signal: AbortSignal.timeout(5000),
+      });
+      const results = await Promise.all([post('SignupRacePassword1!'), post('SignupRacePassword2!')]);
+      assert.deepEqual(results.map((response) => response.status).sort(), [201, 409]);
+      assert.equal((await results.find((response) => response.status === 409).json()).error.code, 'ACCOUNT_EXISTS');
+      assert.equal(await prisma.user.count({ where: { email } }), 1);
+    }, { emailService: { async sendVerificationEmail() {} } });
+  } finally {
+    await prisma.verificationToken.deleteMany({ where: { email } });
+    await prisma.user.deleteMany({ where: { email } });
+    await disconnectPrisma();
+  }
+});
+
+test('concurrent verification consumes a token only once', async (t) => {
+  if (!requireTestDatabase(t)) return;
+  const prisma = getPrismaClient();
+  const repository = createRepositories(prisma);
+  const email = `verify-race-${randomUUID()}@example.test`;
+  const token = randomUUID();
+  const { promise: bothRead, resolve } = Promise.withResolvers();
+  let reads = 0;
+  const concurrent = {
+    ...repository,
+    async verifyEmailWithToken(hash) {
+      if (++reads === 2) resolve();
+      await bothRead;
+      return repository.verifyEmailWithToken(hash);
+    },
+  };
+  try {
+    await repository.createUser({ email, passwordHash: null });
+    await repository.createVerificationToken({ email, tokenHash: hashToken(token), expiresAt: new Date(Date.now() + 60_000) });
+    await withAuthServer(concurrent, async (base) => {
+      const post = () => fetch(`${base}/auth/verify-email`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ token }),
+        signal: AbortSignal.timeout(5000),
+      });
+      const results = await Promise.all([post(), post()]);
+      assert.deepEqual(results.map((response) => response.status).sort(), [200, 400]);
+      assert.equal((await repository.findUserByEmail(email)).emailVerified, true);
+      assert.equal(await repository.findVerificationTokenByHash(hashToken(token)), null);
+    });
+  } finally {
+    await prisma.verificationToken.deleteMany({ where: { email } });
+    await prisma.user.deleteMany({ where: { email } });
+    await disconnectPrisma();
+  }
+});
+
+test('auth token replacement serializes requests and keeps the previous token if insertion fails', async (t) => {
+  if (!requireTestDatabase(t)) return;
+  const prisma = getPrismaClient();
+  const repository = createRepositories(prisma);
+  const email = `token-race-${randomUUID()}@example.test`;
+  const otherEmail = `token-other-${randomUUID()}@example.test`;
+  const expiresAt = new Date(Date.now() + 60_000);
+  const conflictHash = hashToken(randomUUID());
+  try {
+    await repository.createUser({ email, passwordHash: null });
+    for (const [kind, tokens] of [['verification', prisma.verificationToken], ['passwordReset', prisma.passwordResetToken]]) {
+      await Promise.all([randomUUID(), randomUUID()].map((token) => repository.replaceAuthToken(kind, {
+        email, tokenHash: hashToken(token), expiresAt,
+      })));
+      const active = await tokens.findMany({ where: { email } });
+      assert.equal(active.length, 1);
+      await tokens.create({ data: { email: otherEmail, tokenHash: conflictHash, expiresAt } });
+      await assert.rejects(repository.replaceAuthToken(kind, { email, tokenHash: conflictHash, expiresAt }));
+      assert.ok(await tokens.findUnique({ where: { tokenHash: active[0].tokenHash } }));
+    }
+  } finally {
+    const filter = { where: { email: { in: [email, otherEmail] } } };
+    await prisma.verificationToken.deleteMany(filter);
+    await prisma.passwordResetToken.deleteMany(filter);
+    await prisma.user.deleteMany({ where: { email } });
+    await disconnectPrisma();
+  }
+});
+
+test('Google account resolution rolls back failed linking and converges on one user', async (t) => {
+  if (!requireTestDatabase(t)) return;
+  const prisma = getPrismaClient();
+  const repository = createRepositories(prisma);
+  const email = `google-race-${randomUUID()}@example.test`;
+  const identity = { provider: 'google', providerAccountId: randomUUID(), email };
+  const failingLink = {
+    account: prisma.account,
+    simulationRun: prisma.simulationRun,
+    $transaction: (callback) => prisma.$transaction((tx) => callback(new Proxy(tx, {
+      get(target, key, receiver) {
+        if (key !== 'account') return Reflect.get(target, key, receiver);
+        return new Proxy(target.account, {
+          get(account, method, delegate) {
+            if (method === 'create') return async () => { throw new Error('injected link failure'); };
+            return Reflect.get(account, method, delegate);
+          },
+        });
+      },
+    }))),
+  };
+  try {
+    await assert.rejects(createRepositories(failingLink).resolveGoogleIdentity(identity));
+    assert.equal(await repository.findUserByEmail(email), null);
+    const calls = await Promise.all([repository.resolveGoogleIdentity(identity), repository.resolveGoogleIdentity(identity)]);
+    assert.equal(calls[0].user.id, calls[1].user.id);
+    assert.equal(calls.filter((result) => result.accountCreated).length, 1);
+    assert.equal(await prisma.account.count({ where: { userId: calls[0].user.id } }), 1);
+  } finally {
+    await prisma.user.deleteMany({ where: { email } });
+    await disconnectPrisma();
+  }
+});
+
+test('signup recovery cannot issue a session after a concurrent password reset', async (t) => {
+  if (!requireTestDatabase(t)) return;
+  const prisma = getPrismaClient();
+  const repository = createRepositories(prisma);
+  const email = `recovery-race-${randomUUID()}@example.test`;
+  const password = 'PreviousPassword123!';
+  const resetHash = hashToken(randomUUID());
+  try {
+    const user = await repository.createUser({ email, passwordHash: await hashPassword(password) });
+    await repository.createPasswordResetToken({ email, tokenHash: resetHash, expiresAt: new Date(Date.now() + 60_000) });
+    const emailService = {
+      async sendVerificationEmail() {
+        assert.ok(await repository.resetPasswordWithToken(resetHash, await hashPassword('ReplacementPassword123!')));
+      },
+    };
+    await withAuthServer(repository, async (base) => {
+      const response = await fetch(`${base}/auth/signup`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ email, password }),
+      });
+      assert.equal(response.status, 401);
+      assert.equal(response.headers.get('set-cookie'), null);
+      assert.equal(await prisma.session.count({ where: { userId: user.id } }), 0);
+    }, { emailService });
+  } finally {
+    await prisma.verificationToken.deleteMany({ where: { email } });
+    await prisma.passwordResetToken.deleteMany({ where: { email } });
+    await prisma.user.deleteMany({ where: { email } });
+    await disconnectPrisma();
+  }
+});
+
+test('auth checks a hashed normalized email budget before account lookup', async () => {
+  const email = 'private@example.test';
+  const keys = [];
+  const store = {
+    async consume(key) {
+      keys.push(key);
+      return { allowed: !key.includes(':email:'), resetAt: Date.now() + 5000 };
+    },
+  };
+  const repository = { async findUserByEmail() { assert.fail('rate-limited request looked up an account'); } };
+  await withAuthServer(repository, async (base) => {
+    const response = await fetch(`${base}/auth/signin`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: ' Private@EXAMPLE.test ', password: 'Password123!' }),
+    });
+    assert.equal(response.status, 429);
+    assert.match(response.headers.get('retry-after'), /^\d+$/);
+    assert.equal(keys.length, 2);
+    assert.equal(keys[1], `auth:signin:email:${hashToken(email)}`);
+  }, { rateLimitStore: store });
+});
+
+test('Authentication: hosted reset and resend keep delivery alive behind a uniform response', async () => {
+  const email = 'known@example.test';
+  const tasks = [];
+  const delivered = [];
+  const { promise: smtp, resolve: finishDelivery } = Promise.withResolvers();
+  const repository = {
+    replaceAuthToken: async (_kind, value) => value.email === email,
+  };
+  const emailService = {
+    async sendVerificationEmail({ to }) {
+      await smtp;
+      delivered.push(['verify', to]);
+    },
+    async sendPasswordResetEmail({ to }) {
+      await smtp;
+      delivered.push(['reset', to]);
+    },
+  };
+
+  await withAuthServer(repository, async (base) => {
+    const post = (path, address) => fetch(`${base}/auth/${path}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: address }),
+      signal: AbortSignal.timeout(2000),
+    });
+    try {
+      for (const path of ['resend-verification', 'forgot-password']) {
+        const known = await post(path, email);
+        const unknown = await post(path, 'unknown@example.test');
+        assert.equal(known.status, 200);
+        assert.equal(unknown.status, 200);
+        assert.deepEqual(await known.json(), await unknown.json());
+      }
+      assert.equal(tasks.length, 4);
+      assert.deepEqual(delivered, []);
+    } finally {
+      finishDelivery();
+      await Promise.all(tasks);
+    }
+    assert.deepEqual(delivered, [['verify', email], ['reset', email]]);
+  }, { emailService, scheduleAuthEmail: (task) => tasks.push(task) });
+});
+
 test('Authentication: malformed credentials return 400, never 500', async () => {
   await withAuthServer({}, async (base) => {
     const post = (path, body) => fetch(`${base}${path}`, {
@@ -111,6 +349,60 @@ test('Authentication: malformed credentials return 400, never 500', async () => 
     const nonStringToken = await post('/auth/reset-password', { token: 123, password: 'LongEnoughPassword123!' });
     assert.equal(nonStringToken.status, 400);
     assert.equal((await nonStringToken.json()).error.code, 'INVALID_TOKEN');
+  });
+});
+
+test('authentication rejects unsafe credential input before looking up an account', async () => {
+  await withAuthServer({}, async (base) => {
+    for (const [route, email, password, code] of [
+      ['signin', 'user\0@example.test', 'valid-password', 'INVALID_EMAIL'],
+      ['signin', 'user@example.test\u007f', 'valid-password', 'INVALID_EMAIL'],
+      ['signin', 'user@example.test', ['valid-password'], 'INVALID_PASSWORD'],
+      ['signin', 'user@example.test', 'x'.repeat(129), 'INVALID_PASSWORD'],
+      ['signup', 'user@example.test', 'valid\0password', 'INVALID_PASSWORD'],
+    ]) {
+      const result = await fetch(`${base}/auth/${route}`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email, password }),
+      });
+      assert.equal(result.status, 400);
+      assert.equal((await result.json()).error.code, code);
+    }
+  });
+});
+
+test('signout clears malformed session cookies and clears valid cookies when revocation fails', async () => {
+  let revocations = 0;
+  await withAuthServer({
+    async findSessionByHash() { return null; },
+    async revokeSession() { revocations += 1; throw new Error('database unavailable'); },
+  }, async (base) => {
+    const malformed = await fetch(`${base}/auth/signout`, {
+      method: 'POST', headers: { cookie: `limitscope_session=${encodeURIComponent('j:{"x":1}')}` },
+    });
+    assert.equal(malformed.status, 200);
+    assert.match(malformed.headers.get('set-cookie'), /limitscope_session=;/);
+    assert.equal(revocations, 0);
+    const failed = await fetch(`${base}/auth/signout`, {
+      method: 'POST', headers: { cookie: 'limitscope_session=session; limitscope_csrf=csrf', 'x-csrf-token': 'csrf' },
+    });
+    assert.equal(failed.status, 500);
+    assert.match(failed.headers.get('set-cookie'), /limitscope_session=;/);
+    assert.match(failed.headers.get('set-cookie'), /limitscope_csrf=;/);
+    assert.equal(revocations, 1);
+  });
+});
+
+test('authenticated status replaces malformed CSRF cookies with a string token', async () => {
+  await withAuthServer({ async findSessionByHash() {
+    return { expiresAt: new Date(Date.now() + 60_000), user: { id: 'user', email: 'user@example.test' } };
+  } }, async (base) => {
+    const result = await fetch(`${base}/auth/me`, {
+      headers: { cookie: `limitscope_session=session; limitscope_csrf=${encodeURIComponent('j:{}')}` },
+    });
+    const { authenticated, csrfToken } = await result.json();
+    assert.equal(authenticated, true);
+    assert.match(csrfToken, /^[0-9a-f]{32}$/);
+    assert.match(result.headers.get('set-cookie'), new RegExp(`limitscope_csrf=${csrfToken};`));
   });
 });
 
@@ -619,40 +911,16 @@ test('Authentication: the shared limiter enforces one budget across instances an
   assert.equal(failure.code, 'AUTH_RATE_LIMIT_UNAVAILABLE');
 });
 
-test('Authentication: a skipped in-flight prune does not delay the next prune window', async () => {
-  let nowMs = 1000;
+test('authentication requests do not trigger background pruning', async () => {
   let pruneCalls = 0;
-  let resolvePrune;
-  const repository = {
-    async checkAndReserveBudgetBatch() { return { allowed: true }; },
-    pruneRequestBudgets() {
-      pruneCalls += 1;
-      return new Promise((resolve) => { resolvePrune = resolve; });
-    },
-  };
   const store = createSharedRateLimitStore({
-    repository,
-    now: () => nowMs,
-    pruneIntervalMs: 1000,
-    retentionMs: 2000,
+    repository: {
+      async checkAndReserveBudgetBatch() { return { allowed: true, current: 1 }; },
+      async pruneRequestBudgets() { pruneCalls += 1; },
+    },
+    now: () => Date.UTC(2026, 0, 1),
   });
-  const flush = () => new Promise((resolve) => setImmediate(resolve));
-
-  await store.consume('auth:signin:203.0.113.44', { limit: 10, windowMs: 1000 });
-  await flush();
-  assert.equal(pruneCalls, 1);
-
-  // A second request arrives while the first prune is still running. The old
-  // ordering advanced lastPruneAt here, postponing the next prune by an hour.
-  nowMs = 1500;
-  await store.consume('auth:signin:203.0.113.44', { limit: 10, windowMs: 1000 });
-  await flush();
-  assert.equal(pruneCalls, 1);
-
-  resolvePrune();
-  await flush();
-  nowMs = 2100;
-  await store.consume('auth:signin:203.0.113.44', { limit: 10, windowMs: 1000 });
-  await flush();
-  assert.equal(pruneCalls, 2);
+  assert.equal((await store.consume('auth:signin:203.0.113.44', { limit: 10, windowMs: 1000 })).allowed, true);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(pruneCalls, 0);
 });

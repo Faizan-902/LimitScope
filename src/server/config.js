@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { isIP } from 'node:net';
+import { BlockList, isIP } from 'node:net';
 import { fileURLToPath } from 'node:url';
 
 const DEFAULT_CLIENT_ORIGINS = Object.freeze([
@@ -14,8 +14,27 @@ const DEFAULT_CLIENT_ORIGINS = Object.freeze([
 export const CLIENT_BUILD_DIRECTORY = fileURLToPath(new URL('../../dist/client/', import.meta.url));
 
 function isLoopbackHost(host) {
-  const value = host.toLowerCase().replace(/^\[|\]$/g, '');
-  return value === 'localhost' || value === '::1' || (isIP(value) === 4 && value.startsWith('127.'));
+  const value = host.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  return value === 'localhost' || value === '::1' || /^::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(value)
+    || (isIP(value) === 4 && value.startsWith('127.'));
+}
+
+function readTrustedProxy(value = '127.0.0.0/8,::1/128') {
+  const trusted = new BlockList();
+  for (const cidr of value.split(',')) {
+    const match = /^([^/%]+)\/([1-9][0-9]{0,2})$/.exec(cidr.trim());
+    const address = match?.[1];
+    const family = isIP(address ?? '');
+    const prefix = Number(match?.[2]);
+    if (!family || prefix > (family === 4 ? 32 : 128)) {
+      throw new Error('TRUSTED_PROXY_CIDRS must list comma-separated IPv4 or IPv6 CIDRs with a nonzero prefix');
+    }
+    trusted.addSubnet(address, prefix, family === 4 ? 'ipv4' : 'ipv6');
+  }
+  return (address, hop) => {
+    const family = isIP(address);
+    return hop === 0 && family !== 0 && trusted.check(address, family === 4 ? 'ipv4' : 'ipv6');
+  };
 }
 
 export function readPort(value) {
@@ -35,6 +54,7 @@ export function readAllowedOrigins(value, { accessMode = 'local-only' } = {}) {
       if (accessMode === 'hosted') {
         return parsed.protocol !== 'https:'
           || parsed.origin !== origin
+          || isLoopbackHost(parsed.hostname)
           || origin.includes('*');
       }
       return !['http:', 'https:'].includes(parsed.protocol)
@@ -92,6 +112,7 @@ export function readEmailConfig(environment = process.env, { accessMode = 'local
   const user = readRequiredString(environment, 'SMTP_USER');
   const password = readRequiredString(environment, 'SMTP_PASSWORD');
   const from = readRequiredString(environment, 'EMAIL_FROM');
+  if (/[\r\n]/.test(environment.EMAIL_FROM)) throw new Error('EMAIL_FROM must not contain line breaks');
 
   return Object.freeze({
     host,
@@ -140,6 +161,12 @@ export function readRuntimeConfig(environment = process.env) {
       if (accessMode === 'hosted' && parsedAppOrigin.protocol !== 'https:') {
         throw new Error('Hosted APP_ORIGIN must use HTTPS');
       }
+      if (accessMode === 'hosted' && isLoopbackHost(parsedAppOrigin.hostname)) {
+        throw new Error('Hosted APP_ORIGIN must not use a loopback host');
+      }
+      if (accessMode === 'local-only' && (!['http:', 'https:'].includes(parsedAppOrigin.protocol) || !isLoopbackHost(parsedAppOrigin.hostname))) {
+        throw new Error('Local APP_ORIGIN must use a loopback HTTP or HTTPS origin');
+      }
       appOrigin = configuredAppOrigin;
     } catch (error) {
       if (error?.message?.includes('APP_ORIGIN')) throw error;
@@ -171,6 +198,7 @@ export function readRuntimeConfig(environment = process.env) {
     port,
     nodeEnv,
     accessMode,
+    trustProxy: accessMode === 'hosted' ? readTrustedProxy(environment.TRUSTED_PROXY_CIDRS) : false,
     appOrigin,
     frontendOrigin,
     publicOrigin,

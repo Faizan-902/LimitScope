@@ -4,8 +4,10 @@ import { generateTrace, inferTrace, selectExperiment, runBenchmarks } from '../.
 import { DatabaseOperationError } from '../../db/errors.js';
 import { normalizeImport, IMPORT_LIMITS } from '../observations.js';
 import { ApiError, RequestValidationError, ResourceNotFoundError } from '../errors.js';
+import { recordAudit } from '../audit.js';
+import { resolveClientIp } from '../security.js';
 import { createAuthRouter } from './auth.js';
-import { performOneShotInspection, performControlledObservationRun } from '../inspection/inspector.js';
+import { performOneShotInspection, performControlledObservationRun, OBSERVATION_COMPLETE_REASON, OBSERVATION_SOCKET_TIMEOUT_MS } from '../inspection/inspector.js';
 import { generateClientPolicy, restoreClientPolicy } from '../../simulation/client-policy.js';
 import { buildObservableTrace } from '../../simulation/observable-trace.js';
 import { simulatePolicy } from '../../simulation/policy-simulator.js';
@@ -31,8 +33,39 @@ function fingerprint(trace) {
 }
 
 function validateId(value) {
-  if (!UUID_PATTERN.test(value)) throw new RequestValidationError('id must be a UUID');
+  if (typeof value !== 'string' || !UUID_PATTERN.test(value)) throw new RequestValidationError('id must be a UUID');
   return value;
+}
+
+function requireVerifiedOperator(request, _response, next) {
+  if (request.user.emailVerified !== true) {
+    return next(new ApiError(403, 'EMAIL_VERIFICATION_REQUIRED', 'Verify your email before starting active inspection'));
+  }
+  return next();
+}
+
+async function auditInspection(repository, request, action, run) {
+  let details;
+  try {
+    const result = await run();
+    const stopped = result.stopReason && result.stopReason !== OBSERVATION_COMPLETE_REASON;
+    details = { outcome: stopped ? 'stopped' : 'completed' };
+    return result;
+  } catch (error) {
+    const apiError = error instanceof ApiError;
+    details = {
+      outcome: error?.name === 'AbortError' ? 'cancelled' : apiError && error.status < 500 ? 'rejected' : 'failed',
+      ...(apiError ? { code: error.code } : {}),
+    };
+    throw error;
+  } finally {
+    await recordAudit(repository, {
+      action,
+      userId: request.user.id,
+      ipAddress: resolveClientIp(request),
+      details,
+    });
+  }
 }
 
 function validateBenchmarkLimit(value) {
@@ -76,7 +109,7 @@ function validateExperimentBody(body) {
   }
 }
 
-export function createV1Router({ repository, benchmarkRunner = runBenchmarks, authMiddleware, allowedOrigins = [], frontendOrigin = null, publicOrigin = null, emailService = null } = {}) {
+export function createV1Router({ repository, benchmarkRunner = runBenchmarks, authMiddleware, allowedOrigins = [], frontendOrigin = null, publicOrigin = null, emailService = null, scheduleAuthEmail = null, accessMode } = {}) {
   const router = Router();
 
   if (authMiddleware && repository) {
@@ -87,6 +120,7 @@ export function createV1Router({ repository, benchmarkRunner = runBenchmarks, au
       frontendOrigin,
       publicOrigin,
       emailService,
+      scheduleAuthEmail,
     }));
   }
 
@@ -96,15 +130,6 @@ export function createV1Router({ repository, benchmarkRunner = runBenchmarks, au
     }
     next();
   };
-
-  router.get('/health', (_request, response) => {
-    response.json({ status: 'ok' });
-  });
-
-  router.get('/ready', async (_request, response) => {
-    const ready = await requireRepository(repository).checkReady();
-    response.json({ status: ready ? 'ready' : 'not_ready' });
-  });
 
   // --- API Profiles (Private & User-Isolated) ---
   router.post('/api-profiles', requireUser, async (request, response) => {
@@ -160,7 +185,7 @@ export function createV1Router({ repository, benchmarkRunner = runBenchmarks, au
     response.json({ success: true, message: 'API Profile deleted successfully' });
   });
 
-  router.post('/api-profiles/:id/inspect', requireUser, async (request, response) => {
+  router.post('/api-profiles/:id/inspect', requireUser, requireVerifiedOperator, async (request, response) => {
     requireObject(request.body, 'body');
     requireOnlyKeys(request.body, ['authAck'], 'body');
     const id = validateId(request.params.id);
@@ -175,16 +200,17 @@ export function createV1Router({ repository, benchmarkRunner = runBenchmarks, au
     if (!profile.base_url) {
       throw new ApiError(400, 'NO_BASE_URL', 'Profile does not have a registered base URL to inspect');
     }
-    const snapshot = await performOneShotInspection(requireRepository(repository), {
+    const snapshot = await auditInspection(repository, request, 'inspection.one_shot', () => performOneShotInspection(repository, {
       profileId: id,
       userId: request.user.id,
       targetUrl: profile.base_url,
       authAck,
-    });
+      accessMode,
+    }));
     response.status(201).json(snapshot);
   });
 
-  router.post('/api-profiles/:id/observe', requireUser, async (request, response) => {
+  router.post('/api-profiles/:id/observe', requireUser, requireVerifiedOperator, async (request, response) => {
     requireObject(request.body, 'body');
     requireOnlyKeys(request.body, ['authAck', 'requestCount', 'interArrivalMs'], 'body');
     const id = validateId(request.params.id);
@@ -199,15 +225,30 @@ export function createV1Router({ repository, benchmarkRunner = runBenchmarks, au
     if (!profile.base_url) {
       throw new ApiError(400, 'NO_BASE_URL', 'Profile does not have a registered base URL to observe');
     }
-    const result = await performControlledObservationRun(requireRepository(repository), {
-      profileId: id,
-      userId: request.user.id,
-      targetUrl: profile.base_url,
-      authAck,
-      requestCount: request.body?.requestCount ?? 5,
-      interArrivalMs: request.body?.interArrivalMs ?? 2000,
-    });
-    response.status(201).json(result);
+    const controller = new AbortController();
+    // The inbound body has already completed. A premature response close is
+    // what signals loss of the client during the observation.
+    const onClose = () => { if (!response.writableFinished) controller.abort(); };
+    response.once('close', onClose);
+    if (response.destroyed) onClose();
+    response.setTimeout?.(OBSERVATION_SOCKET_TIMEOUT_MS);
+    try {
+      const result = await auditInspection(repository, request, 'inspection.observation', () => performControlledObservationRun(repository, {
+        profileId: id,
+        userId: request.user.id,
+        targetUrl: profile.base_url,
+        authAck,
+        requestCount: request.body?.requestCount ?? 5,
+        interArrivalMs: request.body?.interArrivalMs ?? 2000,
+        signal: controller.signal,
+        accessMode,
+      }));
+      if (!controller.signal.aborted) response.status(201).json(result);
+    } catch (error) {
+      if (!controller.signal.aborted) throw error;
+    } finally {
+      response.off('close', onClose);
+    }
   });
 
   router.get('/api-profiles/:id/inspections', requireUser, async (request, response) => {
@@ -250,6 +291,7 @@ export function createV1Router({ repository, benchmarkRunner = runBenchmarks, au
       profile,
       inferenceResult,
       latestSnapshot,
+      generatedAt: new Date().toISOString(),
     }));
     if (repository.saveClientPolicy) {
       await repository.saveClientPolicy({
@@ -272,7 +314,14 @@ export function createV1Router({ repository, benchmarkRunner = runBenchmarks, au
     }
     const policy = repository.getClientPolicy ? await repository.getClientPolicy(id) : null;
     if (!policy) throw new ResourceNotFoundError();
-    response.json(restoreClientPolicy(policy));
+    let restored;
+    try {
+      restored = restoreClientPolicy(policy);
+    } catch (error) {
+      if (!(error instanceof TypeError || error instanceof RangeError)) throw error;
+      throw new ApiError(503, 'SAVED_POLICY_INVALID', 'The saved policy is invalid. Generate a new policy to continue.');
+    }
+    response.json(restored);
   });
 
   router.post('/api-profiles/:id/simulate-policy', requireUser, async (request, response) => {
@@ -283,25 +332,19 @@ export function createV1Router({ repository, benchmarkRunner = runBenchmarks, au
     }
     requireObject(request.body, 'body');
     requireOnlyKeys(request.body, ['model', 'parameters', 'policy', 'workload'], 'body');
-    const {
-      model = 'fixed-window',
-      parameters = { limit: 10, windowMs: 1000 },
-      policy = {},
-      workload = { count: 30 },
-    } = request.body;
-    const simulation = validateApiOperation(() => simulatePolicy({ model, parameters, policy, workload }));
+    const simulation = validateApiOperation(() => simulatePolicy(request.body));
     response.json(simulation);
   });
 
   router.post('/api-profiles/compare', requireUser, async (request, response) => {
-    const { profileIdA, profileIdB } = request.body ?? {};
-    if (!profileIdA || !profileIdB) {
-      throw new RequestValidationError('profileIdA and profileIdB are required for comparison');
-    }
+    requireObject(request.body, 'body');
+    requireOnlyKeys(request.body, ['profileIdA', 'profileIdB'], 'body');
+    const profileIdA = validateId(request.body.profileIdA);
+    const profileIdB = validateId(request.body.profileIdB);
     const repo = requireRepository(repository);
     const [profileA, profileB] = await Promise.all([
-      repo.getApiProfile(validateId(profileIdA)),
-      repo.getApiProfile(validateId(profileIdB)),
+      repo.getApiProfile(profileIdA),
+      repo.getApiProfile(profileIdB),
     ]);
     if (!profileA || !profileB) throw new ResourceNotFoundError('One or both profiles not found');
     if (profileA.userId !== request.user.id || profileB.userId !== request.user.id) {

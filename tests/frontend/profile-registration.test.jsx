@@ -277,7 +277,7 @@ describe('Profile Registration & Authentication Isolation', () => {
       if (urlStr.endsWith('/api/v1/health')) return jsonResponse({ status: 'ok' });
       if (urlStr.endsWith('/api/v1/ready')) return jsonResponse({ status: 'ready' });
       if (urlStr.endsWith('/api/v1/auth/me')) {
-        return jsonResponse(authenticated ? { authenticated: true, user: testUser } : { authenticated: false, user: null });
+        return jsonResponse(authenticated ? { authenticated: true, user: testUser, csrfToken: 'csrf-123' } : { authenticated: false, user: null });
       }
       if (urlStr.endsWith('/api/v1/auth/signin') && method === 'POST') {
         authenticated = true;

@@ -2,9 +2,8 @@ import {
   extractSessionTokenDetails,
   validateSession,
   readCsrfToken,
-  getSessionCookieNames,
 } from './session.js';
-import { safeCompare } from './tokens.js';
+import { hashToken, safeCompare } from './tokens.js';
 import { ApiError } from '../errors.js';
 import { resolveClientIp } from '../security.js';
 import { createMemoryRateLimitStore } from './rate-limit-store.js';
@@ -66,7 +65,7 @@ export function createAuthMiddleware(repository, {
 
     // Only cookie-authenticated requests carry ambient credentials and can be
     // forged by another origin. Bearer-token clients are not CSRF-able.
-    const hasSessionCookie = getSessionCookieNames().some((name) => Boolean(request.cookies?.[name]));
+    const hasSessionCookie = Boolean(extractSessionTokenDetails(request)?.cookieName);
     if (!hasSessionCookie) return next();
     // Express routes are case-insensitive and non-strict about a trailing slash;
     // compare the same way so a pre-auth path is not accidentally enforced.
@@ -83,29 +82,41 @@ export function createAuthMiddleware(repository, {
     return next();
   };
 
-  const rateLimit = (action, maxRequests, windowMs) => async (request, response, next) => {
+  async function enforceRateLimit(action, subject, maxRequests, windowMs, response) {
+    let result;
     try {
-      const ip = resolveClientIp(request);
-      const result = await rateLimitStore.consume(`auth:${action}:${ip}`, { limit: maxRequests, windowMs });
-      if (!result?.allowed) {
-        if (typeof response?.set === 'function' && Number.isFinite(result?.resetAt)) {
-          response.set('Retry-After', String(Math.max(1, Math.ceil((result.resetAt - Date.now()) / 1000))));
-        }
-        return next(new ApiError(429, 'AUTH_RATE_LIMITED', `Too many ${action.replace(/_/g, ' ')} attempts. Please try again later.`));
-      }
-      return next();
+      result = await rateLimitStore.consume(`auth:${action}:${subject}`, { limit: maxRequests, windowMs });
     } catch {
       // Authentication throttling is a security control. If the shared store
       // cannot enforce it, reject the attempt instead of allowing unlimited
       // cross-instance retries.
-      return next(new ApiError(503, 'AUTH_RATE_LIMIT_UNAVAILABLE', 'Authentication rate limiting is temporarily unavailable; try again shortly'));
+      throw new ApiError(503, 'AUTH_RATE_LIMIT_UNAVAILABLE', 'Authentication rate limiting is temporarily unavailable; try again shortly');
     }
+    if (!result?.allowed) {
+      if (typeof response?.set === 'function' && Number.isFinite(result?.resetAt)) {
+        response.set('Retry-After', String(Math.max(1, Math.ceil((result.resetAt - Date.now()) / 1000))));
+      }
+      throw new ApiError(429, 'AUTH_RATE_LIMITED', `Too many ${action.replace(/_/g, ' ')} attempts. Please try again later.`);
+    }
+  }
+
+  const rateLimit = (action, maxRequests, windowMs) => async (request, response, next) => {
+    try {
+      await enforceRateLimit(action, resolveClientIp(request), maxRequests, windowMs, response);
+    } catch (error) {
+      return next(error);
+    }
+    return next();
   };
+
+  const rateLimitEmail = (action, email, maxRequests, windowMs, response) =>
+    enforceRateLimit(action, `email:${hashToken(email)}`, maxRequests, windowMs, response);
 
   return Object.freeze({
     authenticate,
     requireAuth,
     verifyCsrf,
     rateLimit,
+    rateLimitEmail,
   });
 }

@@ -37,5 +37,7 @@ describe('Authentication email links', () => {
     expect(screen.getByLabelText(/Security token/i)).toHaveValue('reset-token-456');
     expect(window.location.search).toBe('?page=auth');
     expect(screen.getByRole('button', { name: 'Update Password' })).toBeInTheDocument();
+    expect(screen.getByLabelText('Password')).toHaveAttribute('autocomplete', 'new-password');
+    expect(screen.getByLabelText('Password')).toHaveAttribute('maxlength', '128');
   });
 });

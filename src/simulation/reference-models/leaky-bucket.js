@@ -12,7 +12,8 @@ export class ReferenceLeakyBucket extends ReferenceLimiter {
       throw new RangeError('leakRatePerSecond must produce a positive finite service interval');
     }
     super('leaky-bucket', { maxQueueSize, leakRatePerSecond });
-    this.spacingMs = spacingMs;
+    this.queueOriginMs = null;
+    this.scheduledCount = 0;
     this.completions = [];
     this.firstOutstanding = 0;
   }
@@ -39,12 +40,16 @@ export class ReferenceLeakyBucket extends ReferenceLimiter {
     const predecessorCompletion = depth === 0
       ? timestampMs
       : this.completions[this.completions.length - 1];
-    const estimatedCompletionTimeMs = predecessorCompletion + this.spacingMs;
-    if (!Number.isFinite(estimatedCompletionTimeMs) || estimatedCompletionTimeMs <= predecessorCompletion) {
+    const originMs = depth === 0 ? timestampMs : this.queueOriginMs;
+    const position = depth === 0 ? 1 : this.scheduledCount + 1;
+    const estimatedCompletionTimeMs = originMs + position * 1000 / this.parameters.leakRatePerSecond;
+    if (!Number.isSafeInteger(position) || !Number.isFinite(estimatedCompletionTimeMs) || estimatedCompletionTimeMs <= predecessorCompletion) {
       throw new RangeError('Request completion timestamp cannot be represented as a later finite time');
     }
 
     this.firstOutstanding = trimPrefix(this.completions, firstOutstanding);
+    this.queueOriginMs = originMs;
+    this.scheduledCount = position;
     this.completions.push(estimatedCompletionTimeMs);
     return {
       accepted: true,

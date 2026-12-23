@@ -4,6 +4,9 @@ export function normalizeEmail(email) {
   if (typeof email !== 'string') {
     throw new TypeError('Email must be a string');
   }
+  if ([...email].some((character) => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127)) {
+    throw new RangeError('Invalid email format');
+  }
   const trimmed = email.trim().toLowerCase();
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed) || trimmed.length > 254) {
     throw new RangeError('Invalid email format');

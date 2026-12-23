@@ -3,12 +3,20 @@ import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { createV1Router } from '../src/server/routes/v1.js';
 import { normalizeImport } from '../src/server/observations.js';
+import { buildObservableTrace } from '../src/simulation/observable-trace.js';
+
+test('observable projection reports invalid observation shapes before reading fields', () => {
+  const source = normalizeImport('[{"timestamp":0,"status":200}]', { format: 'json' }).trace;
+  for (const observation of [null, [], false]) {
+    assert.throws(() => buildObservableTrace({ ...source, observations: [observation] }), /Observation 1 must be an object/);
+  }
+});
 
 // Dispatch directly through Express Router so these contract regressions do not
 // need a listening socket or an external database.
-function dispatch(router, url, body) {
+function dispatch(router, url, body, method = 'POST') {
   return new Promise((resolve, reject) => {
-    const request = { method: 'POST', url, body, user: { id: 'owner' } };
+    const request = { method, url, body, user: { id: 'owner' } };
     const response = {
       statusCode: 200,
       status(code) { this.statusCode = code; return this; },
@@ -17,6 +25,37 @@ function dispatch(router, url, body) {
     router.handle(request, response, (error) => reject(error ?? new Error('Route did not respond')));
   });
 }
+
+test('loading a malformed saved client policy reports a controlled service error', async () => {
+  const profileId = randomUUID();
+  const router = createV1Router({ repository: {
+    async getApiProfile() { return { id: profileId, userId: 'owner' }; },
+    async getClientPolicy() { return { recommendations: {} }; },
+  } });
+  await assert.rejects(dispatch(router, `/api-profiles/${profileId}/policy`, undefined, 'GET'), {
+    status: 503, code: 'SAVED_POLICY_INVALID',
+  });
+});
+
+test('profile comparison rejects malformed identifiers and unknown fields before reads', async () => {
+  let reads = 0;
+  const router = createV1Router({ repository: {
+    async getApiProfile() { reads += 1; return null; },
+  } });
+  const profileIdA = randomUUID();
+  const profileIdB = randomUUID();
+  for (const body of [[], { profileIdA, profileIdB: [profileIdB] }, { profileIdA, profileIdB, extra: true }]) {
+    await assert.rejects(dispatch(router, '/api-profiles/compare', body), { status: 422 });
+  }
+  assert.equal(reads, 0);
+});
+
+test('observation mappings never read inherited fields', () => {
+  const result = normalizeImport('[{"timestamp":0,"status":200}]', {
+    format: 'json', mapping: { requestId: 'constructor' },
+  });
+  assert.equal(result.records[0].requestId, 'import-1');
+});
 
 test('profile registration rejects truthy non-boolean authorization acknowledgements', async () => {
   let writes = 0;

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { secureFetch, validateTargetUrl } from './network-guard.js';
 import { reserveOutboundBudget, acquireOutboundSlot, OUTBOUND_BUDGETS } from './budget-guard.js';
 import { ApiError } from '../errors.js';
@@ -7,9 +8,16 @@ import { ApiError } from '../errors.js';
 const HOSTED_FUNCTION_MS = 300_000;
 const HOSTED_RESERVE_MS = 60_000;
 const FETCH_TIMEOUT_MS = 5_000;
+const MAX_OBSERVATION_INTERVAL_MS = 60_000;
+export const OBSERVATION_COMPLETE_REASON = 'Completed planned observation schedule';
+export const OBSERVATION_SOCKET_TIMEOUT_MS = OUTBOUND_BUDGETS.maxObservationRun * FETCH_TIMEOUT_MS
+  + (OUTBOUND_BUDGETS.maxObservationRun - 1) * MAX_OBSERVATION_INTERVAL_MS + HOSTED_RESERVE_MS;
 
-function checkOutboundInspectionEnabled() {
-  const isHosted = process.env.LIMITSCOPE_ACCESS_MODE === 'hosted';
+function isHostedInspection(accessMode) {
+  return accessMode === 'hosted' || process.env.LIMITSCOPE_ACCESS_MODE === 'hosted' || process.env.VERCEL === '1';
+}
+
+function checkOutboundInspectionEnabled(isHosted) {
   if (isHosted && process.env.ENABLE_HOSTED_ACTIVE_INSPECTION !== 'true') {
     throw new ApiError(403, 'HOSTED_ACTIVE_INSPECTION_DISABLED',
       'Active outbound inspection is disabled by default in hosted environments. Set ENABLE_HOSTED_ACTIVE_INSPECTION=true to enable authorized inspection, or use manual CSV/JSON observation import.');
@@ -98,8 +106,8 @@ export function extractRateLimitHeaders(rawHeaders) {
   return { rateLimitHeaders: extracted, extractedLimits: normalized };
 }
 
-export async function performOneShotInspection(repository, { profileId, userId, targetUrl, authAck }) {
-  checkOutboundInspectionEnabled();
+export async function performOneShotInspection(repository, { profileId, userId, targetUrl, authAck, accessMode }) {
+  checkOutboundInspectionEnabled(isHostedInspection(accessMode));
 
   if (authAck !== true) {
     throw new ApiError(400, 'AUTHORIZATION_ACK_REQUIRED', 'Operator authorization acknowledgement is required before inspecting an API');
@@ -111,7 +119,7 @@ export async function performOneShotInspection(repository, { profileId, userId, 
   const releaseSlot = await acquireOutboundSlot({ isObservationRun: false, repository });
 
   try {
-    await reserveOutboundBudget(repository, { profileId, host: hostname, count: 1 });
+    await reserveOutboundBudget(repository, { profileId, userId, host: hostname, count: 1 });
     // Perform secured request
     await releaseSlot.assertValid?.();
     const response = await secureFetch(targetUrl, { method: 'GET', timeoutMs: 5000 });
@@ -150,14 +158,18 @@ export async function performOneShotInspection(repository, { profileId, userId, 
 
 export async function performControlledObservationRun(repository, {
   profileId,
-  userId: _userId,
+  userId,
   targetUrl,
   authAck,
   requestCount = 5,
   interArrivalMs = 2000,
-}, { fetchTarget = secureFetch, reserveBudget = reserveOutboundBudget, acquireSlot = acquireOutboundSlot, wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), now = Date.now } = {}) {
+  signal,
+  accessMode = process.env.LIMITSCOPE_ACCESS_MODE,
+}, { fetchTarget = secureFetch, reserveBudget = reserveOutboundBudget, acquireSlot = acquireOutboundSlot, wait = (ms, signal) => delay(ms, undefined, { signal }), now = Date.now } = {}) {
   const invocationStart = now();
-  checkOutboundInspectionEnabled();
+  const hosted = isHostedInspection(accessMode);
+  checkOutboundInspectionEnabled(hosted);
+  signal?.throwIfAborted();
 
   if (authAck !== true) {
     throw new ApiError(400, 'AUTHORIZATION_ACK_REQUIRED', 'Operator authorization acknowledgement is required before observation run');
@@ -166,41 +178,40 @@ export async function performControlledObservationRun(repository, {
   if (!Number.isSafeInteger(requestCount) || requestCount < 2 || requestCount > OUTBOUND_BUDGETS.maxObservationRun) {
     throw new ApiError(422, 'INVALID_OBSERVATION_COUNT', `requestCount must be an integer from 2 through ${OUTBOUND_BUDGETS.maxObservationRun}`);
   }
-  if (!Number.isSafeInteger(interArrivalMs) || interArrivalMs < 2000 || interArrivalMs > 60_000) {
+  if (!Number.isSafeInteger(interArrivalMs) || interArrivalMs < 2000 || interArrivalMs > MAX_OBSERVATION_INTERVAL_MS) {
     throw new ApiError(422, 'INVALID_OBSERVATION_INTERVAL', 'interArrivalMs must be an integer from 2000 through 60000');
   }
   const count = requestCount;
   const interval = interArrivalMs;
 
-  if (process.env.VERCEL === '1' && count * FETCH_TIMEOUT_MS + (count - 1) * interval > HOSTED_FUNCTION_MS - HOSTED_RESERVE_MS) {
+  const deadline = hosted ? invocationStart + HOSTED_FUNCTION_MS - HOSTED_RESERVE_MS : Infinity;
+  if (hosted && count * FETCH_TIMEOUT_MS + (count - 1) * interval > deadline - invocationStart) {
     throw new ApiError(422, 'OBSERVATION_SCHEDULE_TOO_LONG',
       'Observation schedule exceeds the hosted execution budget; reduce requestCount or interArrivalMs');
   }
 
   const { hostname } = validateTargetUrl(targetUrl);
   // Acquire the slot before charging quota so denied jobs leave counters alone.
-  const releaseSlot = await acquireSlot({ isObservationRun: true, repository });
+  const releaseSlot = await acquireSlot({ isObservationRun: true, repository, signal });
 
   const observations = [];
   const records = [];
   let stopReason = null;
 
   try {
-    await reserveBudget(repository, { profileId, host: hostname, count });
+    signal?.throwIfAborted();
+    await reserveBudget(repository, { profileId, userId, host: hostname, count });
     let startVirtualTime = null;
     for (let index = 0; index < count; index += 1) {
-      if (process.env.VERCEL === '1' && now() + (index > 0 ? interval : 0) + FETCH_TIMEOUT_MS > invocationStart + HOSTED_FUNCTION_MS - HOSTED_RESERVE_MS) {
+      signal?.throwIfAborted();
+      if (hosted && now() + (index > 0 ? interval : 0) + FETCH_TIMEOUT_MS > deadline) {
         stopReason = 'Hosted execution deadline approaching; observation run stopped';
         break;
       }
       if (index > 0) {
-        await wait(interval);
+        await wait(interval, signal);
       }
-
-      if (process.env.VERCEL === '1' && now() + FETCH_TIMEOUT_MS > invocationStart + HOSTED_FUNCTION_MS - HOSTED_RESERVE_MS) {
-        stopReason = 'Hosted execution deadline approaching; observation run stopped';
-        break;
-      }
+      signal?.throwIfAborted();
 
       try {
         await releaseSlot.assertValid?.();
@@ -209,15 +220,23 @@ export async function performControlledObservationRun(repository, {
         stopReason = 'Inspection lease lost; observation run stopped';
         break;
       }
+      signal?.throwIfAborted();
       const reqStart = now();
+      if (hosted && reqStart + FETCH_TIMEOUT_MS > deadline) {
+        stopReason = 'Hosted execution deadline approaching; observation run stopped';
+        break;
+      }
       if (startVirtualTime === null) startVirtualTime = reqStart;
       let res;
       try {
-        res = await fetchTarget(targetUrl, { method: 'GET', timeoutMs: FETCH_TIMEOUT_MS });
+        res = await fetchTarget(targetUrl, { method: 'GET', timeoutMs: FETCH_TIMEOUT_MS, signal });
       } catch (err) {
-        stopReason = `Error: ${err.message}`;
+        signal?.throwIfAborted();
+        if (err instanceof ApiError && ['SSRF_BLOCKED_IP', 'SSRF_BLOCKED_HOST'].includes(err.code)) throw err;
+        stopReason = 'Outbound inspection request failed; observation run stopped';
         break;
       }
+      signal?.throwIfAborted();
 
       const { rateLimitHeaders, extractedLimits } = extractRateLimitHeaders(res.headers);
       if (!((res.statusCode >= 200 && res.statusCode < 300) || res.statusCode === 429)) {
@@ -260,6 +279,7 @@ export async function performControlledObservationRun(repository, {
     await releaseSlot();
   }
 
+  signal?.throwIfAborted();
   if (observations.length === 0) {
     return { id: null, profileId, observationCount: 0, stopReason, trace: null, records, createdAt: null };
   }
@@ -298,7 +318,7 @@ export async function performControlledObservationRun(repository, {
     id: savedImport.id,
     profileId,
     observationCount: observations.length,
-    stopReason: stopReason ?? 'Completed planned observation schedule',
+    stopReason: stopReason ?? OBSERVATION_COMPLETE_REASON,
     trace,
     records,
     createdAt: savedImport.created_at,

@@ -3,6 +3,7 @@ import helmet from 'helmet';
 import cookieParser from 'cookie-parser';
 import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
+import { basename } from 'node:path';
 import { CLIENT_BUILD_DIRECTORY } from './config.js';
 import { DatabaseCapacityError, DatabaseOperationError } from '../db/errors.js';
 import { API_LIMITS } from './validation.js';
@@ -13,6 +14,9 @@ import { createAuthMiddleware } from './auth/middleware.js';
 import { createEmailService } from './auth/email.js';
 import { createMemoryRateLimitStore, createSharedRateLimitStore } from './auth/rate-limit-store.js';
 
+export const HEALTH_PATHS = Object.freeze(['/health', '/api/health', '/api/v1/health']);
+export const READY_PATHS = Object.freeze(['/ready', '/api/ready', '/api/v1/ready']);
+
 function defaultLogEvent(event) {
   process.stdout.write(`${JSON.stringify({ timestamp: new Date().toISOString(), entryPoint: 'http', ...event })}\n`);
 }
@@ -20,6 +24,7 @@ function defaultLogEvent(event) {
 function routeName(request) {
   const path = request.route?.path;
   if (typeof path !== 'string') return 'unmatched';
+  if (path.startsWith('/api/v1/')) return path;
   const base = request.baseUrl || (request.originalUrl?.startsWith('/api/v1/') ? '/api/v1' : '');
   return `${base}${path}`;
 }
@@ -32,6 +37,7 @@ export function createApp({
   publicOrigin = null,
   emailConfig = null,
   emailService = null,
+  scheduleAuthEmail = null,
   requestGuardOptions,
   serveClient = false,
   clientBuildDirectory = CLIENT_BUILD_DIRECTORY,
@@ -65,7 +71,10 @@ export function createApp({
     response.on('close', () => record(!response.writableFinished));
     next();
   });
-  app.use(helmet());
+  app.use(helmet(accessMode === 'local-only' ? {
+    strictTransportSecurity: false,
+    contentSecurityPolicy: { directives: { upgradeInsecureRequests: null } },
+  } : {}));
   app.use(cookieParser());
   app.use((_request, response, next) => {
     response.set('Cache-Control', 'no-store');
@@ -90,19 +99,25 @@ export function createApp({
 
   const handleHealth = (_request, response) => response.json({ status: 'ok' });
   const handleReady = async (request, response) => {
+    const versioned = request.route.path === '/api/v1/ready';
     try {
-      if (repository) await repository.checkReady();
+      if (repository) {
+        if (!await repository.checkReady()) throw new DatabaseOperationError();
+      } else if (versioned) {
+        throw new DatabaseOperationError();
+      }
       response.json({ status: 'ready' });
     } catch {
       logEvent({ event: 'readiness_failure', requestId: request.id, code: 'DATABASE_UNAVAILABLE' });
-      response.status(503).json({ status: 'unavailable' });
+      response.status(503).json(versioned
+        ? { error: { code: 'DATABASE_UNAVAILABLE', message: 'The database is unavailable or not ready to serve this request' } }
+        : { status: 'unavailable' });
     }
   };
 
-  app.get('/health', handleHealth);
-  app.get('/api/health', handleHealth);
-  app.get('/ready', handleReady);
-  app.get('/api/ready', handleReady);
+  app.use('/api/v1', createOriginGuard(allowedOrigins));
+  for (const path of HEALTH_PATHS) app.get(path, handleHealth);
+  for (const path of READY_PATHS) app.get(path, handleReady);
   const jsonParser = express.json({ limit: API_LIMITS.maxJsonBodyBytes, strict: true, inflate: false });
   const boundedRawParser = express.raw({ limit: API_LIMITS.maxJsonBodyBytes, inflate: false, type: () => true });
   app.use('/api/v1', (request, response, next) => {
@@ -110,7 +125,6 @@ export function createApp({
     if (!hasBody) return next();
     return (request.is('application/json') ? jsonParser : boundedRawParser)(request, response, next);
   });
-  app.use('/api/v1', createOriginGuard(allowedOrigins));
   app.use('/api/v1', guards.generalMiddleware);
   if (authMiddleware) {
     app.use('/api/v1', authMiddleware.authenticate);
@@ -131,15 +145,26 @@ export function createApp({
   });
   app.use('/api/v1', createV1Router({
     repository,
+    accessMode,
     ...(benchmarkRunner ? { benchmarkRunner } : {}),
     authMiddleware,
     allowedOrigins,
     frontendOrigin,
     publicOrigin,
     emailService: resolvedEmailService,
+    scheduleAuthEmail,
   }));
   if (serveClient) {
-    app.use(express.static(clientBuildDirectory, { dotfiles: 'deny', fallthrough: true, index: false, maxAge: '1h' }));
+    app.use(express.static(clientBuildDirectory, {
+      dotfiles: 'deny',
+      fallthrough: true,
+      index: false,
+      maxAge: '1h',
+      setHeaders(response, filePath) {
+        if (basename(filePath) === 'index.html') response.setHeader('Cache-Control', 'no-cache');
+        else response.removeHeader('Cache-Control');
+      },
+    }));
     app.use((request, response, next) => {
       if (request.method !== 'GET' || /^\/api(?:\/|$)/.test(request.path) || !request.accepts('html')) {
         next();

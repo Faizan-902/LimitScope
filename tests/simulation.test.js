@@ -49,6 +49,10 @@ test('limiter factory exposes five models and rejects unknown names', () => {
   ]);
   assert.ok(createLimiter('fixed-window', { limit: 1, windowMs: 10 }) instanceof FixedWindowLimiter);
   assert.throws(() => createLimiter('unknown', {}), /Unknown limiter model/);
+  for (const model of ['constructor', '__proto__']) {
+    assert.throws(() => createLimiter(model, {}), RangeError);
+    assert.throws(() => createReferenceModel(model, {}), RangeError);
+  }
 });
 
 test('all limiter constructors validate configuration', () => {
@@ -130,8 +134,8 @@ test('epoch-window models reject unrepresentable window indices without corrupti
   const fixed = new FixedWindowLimiter({ limit: 1, windowMs: Number.MIN_VALUE });
   const counter = new SlidingCounterLimiter({ limit: 1, windowMs: Number.MIN_VALUE });
 
-  assert.throws(() => fixed.process(Number.MAX_VALUE), /non-finite window index/);
-  assert.throws(() => counter.process(Number.MAX_VALUE), /non-finite window index/);
+  assert.throws(() => fixed.process(Number.MAX_VALUE), /unsafe window index/);
+  assert.throws(() => counter.process(Number.MAX_VALUE), /unsafe window index/);
   assert.equal(fixed.process(0).accepted, true);
   assert.equal(counter.process(0).accepted, true);
 });
@@ -275,4 +279,67 @@ test('sliding counter clamps previousWeight to [0, 1] on large timestamp boundar
   assert.equal(r2.accepted, true);
   assert.ok(d2.estimatedCount >= 0 && d2.estimatedCount <= 10);
   assert.ok(r2.estimatedCount >= 0 && r2.estimatedCount <= 10);
+});
+
+function decisions(model, parameters) {
+  const limiter = createLimiter(model, parameters);
+  const reference = createReferenceModel(model, parameters);
+  return [limiter.process.bind(limiter), reference.decide.bind(reference)];
+}
+
+test('window models reject timestamps that cannot represent distinct windows', () => {
+  for (const model of ['fixed-window', 'sliding-counter', 'sliding-log']) {
+    for (const decide of decisions(model, { limit: 1, windowMs: 1 })) {
+      assert.throws(() => decide(2 ** 55), RangeError, model);
+      assert.equal(decide(0).accepted, true);
+      assert.equal(decide(0).accepted, false);
+    }
+  }
+});
+
+test('sliding counter admits the exact weighted boundary and rejects early arrivals', () => {
+  for (const decide of decisions('sliding-counter', { limit: 100, windowMs: 11 })) {
+    for (let i = 0; i < 100; i++) assert.equal(decide(0).accepted, true);
+    assert.equal(decide(11.109999).accepted, false);
+    assert.equal(decide(11.11).accepted, true);
+  }
+});
+
+test('token buckets sustain fractional refill rates without admitting sub-token capacity', () => {
+  assert.throws(() => decisions('token-bucket', { capacity: 0.5, refillRatePerSecond: 7 }), RangeError);
+  assert.throws(() => createReferenceModel('token-bucket', { capacity: 0.5, refillRatePerSecond: 7 }), RangeError);
+  for (const decide of decisions('token-bucket', { capacity: 1, refillRatePerSecond: 7 })) {
+    assert.equal(decide(0).accepted, true);
+    for (let i = 1; i <= 1000; i++) {
+      const timestamp = i * 1000 / 7;
+      assert.equal(decide(timestamp - 0.001).accepted, false, `before refill ${i}`);
+      assert.equal(decide(timestamp).accepted, true, `refill ${i}`);
+    }
+  }
+});
+
+test('leaky bucket computes FIFO completions without accumulating fractional interval drift', () => {
+  for (const decide of decisions('leaky-bucket', { maxQueueSize: 100, leakRatePerSecond: 7 })) {
+    for (let i = 1; i <= 100; i++) {
+      assert.equal(decide(0).estimatedCompletionTimeMs, i * 1000 / 7);
+    }
+    assert.equal(decide(1000).queueDepth, 94);
+  }
+});
+
+test('policy simulation measures elapsed time from the first request', () => {
+  const policy = { suggestedIntervalMs: { value: 150 } };
+  const single = simulatePolicy({ policy, workload: { count: 1 } });
+  assert.equal(single.naive.durationMs, 0);
+  assert.equal(single.paced.durationMs, 0);
+  const three = simulatePolicy({ policy, workload: { count: 3 } });
+  assert.equal(three.naive.durationMs, 10);
+  assert.equal(three.paced.durationMs, 300);
+});
+
+test('omitting the workload count consistently uses the default simulation size', () => {
+  const expected = simulatePolicy();
+  assert.equal(expected.requestCount, 30);
+  assert.deepEqual(simulatePolicy({ workload: {} }), expected);
+  assert.deepEqual(simulatePolicy({ workload: { arrivalPattern: 'burst_then_steady' } }), expected);
 });

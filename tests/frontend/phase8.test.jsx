@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor, within } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '../../src/client/src/App.jsx';
@@ -30,6 +30,7 @@ const mockProfiles = [
     created_at: new Date('2026-01-02').toISOString(),
   },
 ];
+const verifiedOperator = { id: 'operator', emailVerified: true };
 
 const mockSnapshot = {
   id: 'snap-1',
@@ -56,10 +57,10 @@ const mockPolicy = {
   leadingModel: 'token-bucket',
   isAmbiguous: false,
   recommendations: {
-    safeRequestBudget: { value: 80, unit: 'req / window', tag: 'Conservative Safe Budget', explanation: '80% of capacity' },
-    suggestedIntervalMs: { value: 1200, unit: 'ms between requests', tag: 'Conservative Paced Interval', explanation: 'Even pacing' },
-    cooldownMs: { value: 2000, unit: 'ms cooldown', tag: 'Exponential Backoff Base', explanation: 'Base cooldown' },
-    maxInFlightRequests: { value: 2, unit: 'concurrent requests', tag: 'In-Flight Limit', explanation: 'Concurrency guard' },
+    safeRequestBudget: { value: 80, unit: 'req / window', tag: 'Evidence-supported', explanation: '80% of capacity' },
+    suggestedIntervalMs: { value: 1200, unit: 'ms between requests', tag: 'Hypothesis-dependent', explanation: 'Even pacing' },
+    cooldownMs: { value: 2000, unit: 'ms cooldown', tag: 'Conservative default', explanation: 'Base cooldown' },
+    maxInFlightRequests: { value: 2, unit: 'concurrent requests', tag: 'Conservative default', explanation: 'Concurrency guard' },
   },
   modelGuidance: [
     { title: 'Token Bucket Handling', text: 'Space out bursts smoothly.' },
@@ -97,7 +98,7 @@ function fetchFor(routes = {}) {
     if (path === `/api/v1/api-profiles/${mockProfiles[0].id}/policy`) {
       return jsonResponse(mockPolicy);
     }
-    if (path === '/api/v1/auth/me') return jsonResponse({ error: { code: 'UNAUTHORIZED' } }, 401);
+    if (path === '/api/v1/auth/me') return jsonResponse({ authenticated: false, user: null });
     return jsonResponse({ error: { code: 'NOT_FOUND', message: 'Route not found' } }, 404);
   });
 }
@@ -178,7 +179,7 @@ describe('LimitScope Phase 8 Features', () => {
       [`POST /api/v1/api-profiles/${mockProfiles[0].id}/inspect`]: () => jsonResponse(mockSnapshot),
     });
 
-    render(<InspectPage profiles={mockProfiles} activeProfileId={mockProfiles[0].id} />);
+    render(<InspectPage user={verifiedOperator} profiles={mockProfiles} activeProfileId={mockProfiles[0].id} />);
     expect(await screen.findByText(/Latest Inspection Snapshot/i)).toBeInTheDocument();
     expect(screen.getByText('HTTP 200')).toBeInTheDocument();
     expect(screen.getByText('3600s')).toBeInTheDocument();
@@ -192,9 +193,40 @@ describe('LimitScope Phase 8 Features', () => {
     await user.click(inspectBtn);
   });
 
+  it('keeps draft observation numbers editable and validates them before submission', async () => {
+    const observe = vi.fn(() => jsonResponse({ observationCount: 2 }));
+    globalThis.fetch = fetchFor({ [`POST /api/v1/api-profiles/${mockProfiles[0].id}/observe`]: observe });
+    const user = userEvent.setup();
+    render(<InspectPage user={verifiedOperator} profiles={mockProfiles} activeProfileId={mockProfiles[0].id} />);
+    await user.click(await screen.findByRole('checkbox', { name: /I confirm I am authorized/i }));
+    const count = screen.getByLabelText(/Request Count/);
+    const interval = screen.getByLabelText(/Interval \(ms/);
+    await user.clear(count);
+    expect(count).toHaveValue(null);
+    await user.click(screen.getByRole('button', { name: /Run Observation/ }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Request count must be a whole number');
+    expect(observe).not.toHaveBeenCalled();
+    await user.type(count, '2');
+    await user.clear(interval);
+    await user.type(interval, '2251');
+    await user.click(screen.getByRole('button', { name: /Run Observation/ }));
+    const [, options] = globalThis.fetch.mock.calls.find(([url]) => url.endsWith('/observe'));
+    expect(JSON.parse(options.body)).toEqual({ authAck: true, requestCount: 2, interArrivalMs: 2251 });
+    expect(await screen.findByText('Observation Run Complete')).toBeInTheDocument();
+  });
+
+  it('offers email-verification guidance instead of running inspection for unverified users', async () => {
+    const user = userEvent.setup();
+    render(<InspectPage user={{ id: 'operator', emailVerified: false }} profiles={mockProfiles} activeProfileId={mockProfiles[0].id} />);
+    await user.click(await screen.findByRole('checkbox', { name: /I confirm I am authorized/i }));
+    expect(screen.getByText('Verify your email before starting active inspection.')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Run One-Shot Inspection/ })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /Run Observation/ })).toBeDisabled();
+  });
+
   it('loads the selected inspection profile when profiles arrive after page mount', async () => {
     const { rerender } = render(<InspectPage profiles={[]} activeProfileId="" />);
-    rerender(<InspectPage profiles={mockProfiles} activeProfileId={mockProfiles[0].id} />);
+    rerender(<InspectPage user={verifiedOperator} profiles={mockProfiles} activeProfileId={mockProfiles[0].id} />);
     expect(await screen.findByRole('checkbox', { name: /I confirm I am authorized/i })).toBeEnabled();
     expect(screen.getByLabelText('Select Registered API Profile')).toHaveValue(mockProfiles[0].id);
   });
@@ -210,12 +242,35 @@ describe('LimitScope Phase 8 Features', () => {
     expect(await screen.findByText(/Recommended Client Parameters/i)).toBeInTheDocument();
     expect(screen.getByText('80')).toBeInTheDocument();
     expect(screen.getByText('1200 ms')).toBeInTheDocument();
-    expect(screen.getByText(/Conservative Safe Budget/i)).toBeInTheDocument();
+    expect(screen.getByText('Evidence-supported')).toHaveClass('tag-evidence-supported');
+    expect(screen.getByText('Hypothesis-dependent')).toHaveClass('tag-hypothesis-dependent');
+    expect(screen.getAllByText('Conservative default')[0]).toHaveClass('tag-conservative-default');
 
     const simBtn = screen.getByRole('button', { name: /Simulate Policy vs Naive Workload/i });
     await user.click(simBtn);
     expect(await screen.findByText(/Simulation Comparison/i)).toBeInTheDocument();
     expect(screen.getByText('Rejections Avoided:')).toBeInTheDocument();
+  });
+
+  it('names tied models and highlights a policy simulation that increases rejections', async () => {
+    const user = userEvent.setup();
+    const policy = { ...mockPolicy, isAmbiguous: true, exportJson: { ...mockPolicy.exportJson, tiedModels: ['fixed-window', 'token-bucket'] } };
+    globalThis.fetch = fetchFor({
+      [`GET /api/v1/api-profiles/${mockProfiles[0].id}/policy`]: () => jsonResponse(policy),
+      [`POST /api/v1/api-profiles/${mockProfiles[0].id}/simulate-policy`]: () => jsonResponse({
+        ...mockSim,
+        naive: mockSim.paced,
+        paced: mockSim.naive,
+        improvement: { rejectionsAvoided: -10, rejectionRateReduction: -0.5, isRegression: true },
+      }),
+    });
+    render(<PolicyAdvisorPage profiles={mockProfiles} activeProfileId={mockProfiles[0].id} />);
+    expect(await screen.findByText('Tied models · Fixed window, Token bucket')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /Simulate Policy vs Naive Workload/i }));
+    const warning = await screen.findByText('Regression. Pacing increased rejections.');
+    expect(warning.closest('.improvement-summary')).toHaveClass('improvement-regression');
+    expect(screen.getByText('Additional rejections:').parentElement).toHaveTextContent('10');
+    expect(screen.queryByText('Rejections Avoided:')).not.toBeInTheDocument();
   });
 
   it('keeps policy and simulation results bound to the selected profile', async () => {
@@ -297,7 +352,7 @@ describe('LimitScope Phase 8 Features', () => {
     const mockUser = { id: 'u1', email: 'architect@example.test', emailVerified: true };
 
     globalThis.fetch = fetchFor({
-      '/api/v1/auth/me': () => jsonResponse({ user: mockUser }),
+      '/api/v1/auth/me': () => jsonResponse({ authenticated: true, user: mockUser, csrfToken: 'csrf-test' }),
       'POST /api/v1/auth/signout': () => jsonResponse({ success: true }),
     });
 
@@ -326,7 +381,7 @@ describe('LimitScope Phase 8 Features', () => {
   it('reports a failed sign out and preserves the signed-in state', async () => {
     const user = userEvent.setup();
     globalThis.fetch = fetchFor({
-      '/api/v1/auth/me': () => jsonResponse({ user: { id: 'u1', email: 'architect@example.test', emailVerified: true } }),
+      '/api/v1/auth/me': () => jsonResponse({ authenticated: true, user: { id: 'u1', email: 'architect@example.test', emailVerified: true }, csrfToken: 'csrf-test' }),
       'POST /api/v1/auth/signout': () => jsonResponse({ error: { message: 'Session service unavailable' } }, 503),
     });
     render(<App />);
@@ -337,6 +392,26 @@ describe('LimitScope Phase 8 Features', () => {
     expect(screen.queryByRole('button', { name: 'Sign In' })).not.toBeInTheDocument();
   });
 
+  it('clears the workspace if signout fails after clearing the browser session', async () => {
+    const user = userEvent.setup();
+    let signedIn = true;
+    globalThis.fetch = fetchFor({
+      '/api/v1/auth/me': () => jsonResponse(signedIn
+        ? { authenticated: true, user: { id: 'u1', email: 'architect@example.test', emailVerified: true }, csrfToken: 'csrf-test' }
+        : { authenticated: false, user: null }),
+      'POST /api/v1/auth/signout': () => {
+        signedIn = false;
+        return jsonResponse({ error: { message: 'Session service unavailable' } }, 503);
+      },
+    });
+    render(<App />);
+    await user.click(await screen.findByTitle('Account Settings'));
+    await user.click(screen.getByRole('button', { name: /Sign Out/i }));
+    expect(await screen.findByRole('button', { name: 'Sign In' })).toBeInTheDocument();
+    expect(screen.queryByText('architect@example.test')).not.toBeInTheDocument();
+    expect(screen.getByRole('alert')).toHaveTextContent('Server session revocation could not be confirmed');
+  });
+
   it('inspect page displays error banner when outbound inspection is disabled or rate limited', async () => {
     const user = userEvent.setup();
     globalThis.fetch = fetchFor({
@@ -344,7 +419,7 @@ describe('LimitScope Phase 8 Features', () => {
         jsonResponse({ error: { code: 'OUTBOUND_INSPECTION_DISABLED', message: 'Active outbound inspection is currently disabled by operator policy.' } }, 403),
     });
 
-    render(<InspectPage profiles={mockProfiles} activeProfileId={mockProfiles[0].id} />);
+    render(<InspectPage user={verifiedOperator} profiles={mockProfiles} activeProfileId={mockProfiles[0].id} />);
     const inspectBtn = await screen.findByRole('button', { name: /Run One-Shot Inspection/i });
     await user.click(await screen.findByRole('checkbox', { name: /I confirm I am authorized/i }));
     await user.click(inspectBtn);
@@ -362,7 +437,7 @@ describe('LimitScope Phase 8 Features', () => {
       [`GET /api/v1/api-profiles/${mockProfiles[1].id}`]: () => jsonResponse({ ...mockProfiles[1], inspections: [] }),
       [`POST /api/v1/api-profiles/${mockProfiles[1].id}/inspect`]: outbound,
     });
-    render(<InspectPage profiles={mockProfiles} activeProfileId={mockProfiles[0].id} />);
+    render(<InspectPage user={verifiedOperator} profiles={mockProfiles} activeProfileId={mockProfiles[0].id} />);
     const checkbox = screen.getByRole('checkbox', { name: /I confirm I am authorized/i });
     expect(checkbox).toBeDisabled();
     await user.selectOptions(screen.getByLabelText('Select Registered API Profile'), mockProfiles[1].id);
@@ -379,7 +454,7 @@ describe('LimitScope Phase 8 Features', () => {
     globalThis.fetch = fetchFor({
       [`GET /api/v1/api-profiles/${mockProfiles[1].id}`]: () => jsonResponse({ ...mockProfiles[1], inspections: [] }),
     });
-    render(<InspectPage profiles={mockProfiles} activeProfileId={mockProfiles[0].id} />);
+    render(<InspectPage user={verifiedOperator} profiles={mockProfiles} activeProfileId={mockProfiles[0].id} />);
     const checkbox = await screen.findByRole('checkbox', { name: /I confirm I am authorized/i });
     await screen.findByText('Latest Inspection Snapshot');
     await user.click(checkbox);
@@ -392,7 +467,7 @@ describe('LimitScope Phase 8 Features', () => {
   it('confirms Google Sign-In is absent from dashboard, overview, account settings, and main layout', async () => {
     const mockUser = { id: 'u1', email: 'architect@example.test', emailVerified: true };
     globalThis.fetch = fetchFor({
-      '/api/v1/auth/me': () => jsonResponse({ user: mockUser }),
+      '/api/v1/auth/me': () => jsonResponse({ authenticated: true, user: mockUser, csrfToken: 'csrf-test' }),
     });
 
     render(<App />);

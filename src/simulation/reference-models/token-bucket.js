@@ -7,6 +7,7 @@ export class ReferenceTokenBucket extends ReferenceLimiter {
     const { capacity, refillRatePerSecond } = parameters;
     requirePositiveFinite(capacity, 'capacity');
     requirePositiveFinite(refillRatePerSecond, 'refillRatePerSecond');
+    if (capacity < 1) throw new RangeError('capacity must be at least one token');
     if (capacity > Number.MAX_SAFE_INTEGER) throw new RangeError('capacity cannot exceed the largest safely representable token count');
     super('token-bucket', { capacity, refillRatePerSecond });
     this.available = capacity;
@@ -14,20 +15,25 @@ export class ReferenceTokenBucket extends ReferenceLimiter {
   }
 
   decide(timestampMs) {
-    if (this.refilledThroughMs !== null) {
-      const elapsedMs = timestampMs - this.refilledThroughMs;
-      const accruedTokens = elapsedMs * this.parameters.refillRatePerSecond / 1000;
-      this.available = Math.min(this.parameters.capacity, this.available + accruedTokens);
+    const { capacity, refillRatePerSecond } = this.parameters;
+    const elapsedMs = this.refilledThroughMs === null ? 0 : timestampMs - this.refilledThroughMs;
+    // Rejected requests do not change the refill baseline.
+    const balance = Math.min(capacity, this.available + elapsedMs * refillRatePerSecond / 1000);
+    // Account for subtraction of rounded timestamps at a refill boundary.
+    const timestampRounding = elapsedMs > 0
+      ? Math.min(1e-9, Number.EPSILON * timestampMs * refillRatePerSecond / 1000)
+      : 0;
+    const accepted = balance >= 1 || 1 - balance <= 4 * Number.EPSILON + timestampRounding;
+    const remaining = accepted ? Math.max(0, balance - 1) : balance;
+    if (accepted) {
+      this.available = remaining;
+      this.refilledThroughMs = timestampMs;
     }
-    this.refilledThroughMs = timestampMs;
 
-    const roundingAllowance = Number.EPSILON * Math.max(1, this.available) * 4;
-    const accepted = this.available + roundingAllowance >= 1;
-    if (accepted) this.available = Math.max(0, this.available - 1);
     return {
       accepted,
       reason: accepted ? 'accepted' : 'insufficient-tokens',
-      tokens: this.available,
+      tokens: remaining,
       capacity: this.parameters.capacity,
     };
   }

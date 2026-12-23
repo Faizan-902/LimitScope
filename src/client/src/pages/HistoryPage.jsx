@@ -46,7 +46,7 @@ export default function HistoryPage({ profiles = [], activeProfileId, onNavigate
       {profiles.length === 0 ? (
         <div className="panel empty-state">
           <span className="empty-mark" aria-hidden="true">◷</span>
-          <h3>No API Profiles Registered Yet</h3>
+          <h2>No API Profiles Registered Yet</h2>
           <p>Register an API profile to view historical inspection snapshots and observation imports.</p>
           {onNavigate && (
             <div style={{ marginTop: '16px' }}>
@@ -80,14 +80,16 @@ export default function HistoryPage({ profiles = [], activeProfileId, onNavigate
       {loading && <p role="status">Loading profile history…</p>}
       <div className="history-sections-grid" aria-busy={loading}>
         <div className="panel history-col">
-          <h3>Inspection Snapshots ({inspections.length})</h3>
+          <h2>Inspection Snapshots ({inspections.length})</h2>
           {inspections.length === 0 ? (
             <p className="empty-subtext">No inspection snapshots recorded yet. Use the Inspect API workspace to perform one-shot inspection.</p>
           ) : (
             <div className="timeline-list">
               {inspections.map((item, idx) => {
                 const prev = inspections[idx + 1];
-                const quotaChanged = prev && prev.extractedLimits?.limit !== item.extractedLimits?.limit;
+                const previousLimit = prev?.extractedLimits?.limit;
+                const currentLimit = item.extractedLimits?.limit;
+                const quotaChanged = previousLimit != null && currentLimit != null && previousLimit !== currentLimit;
                 return (
                   <div key={item.id} className="timeline-item">
                     <div className="timeline-header">
@@ -102,7 +104,7 @@ export default function HistoryPage({ profiles = [], activeProfileId, onNavigate
                       <div>Reset In: <strong>{item.extractedLimits?.resetSeconds != null ? `${item.extractedLimits.resetSeconds}s` : 'N/A'}</strong></div>
                       {quotaChanged && (
                         <div className="quota-change-alert">
-                          ⚠️ Quota limit changed from {prev.extractedLimits?.limit} to {item.extractedLimits?.limit}
+                          ⚠️ Quota limit changed from {previousLimit} to {currentLimit}
                         </div>
                       )}
                     </div>
@@ -114,7 +116,7 @@ export default function HistoryPage({ profiles = [], activeProfileId, onNavigate
         </div>
 
         <div className="panel history-col">
-          <h3>Observation Imports ({imports.length})</h3>
+          <h2>Observation Imports ({imports.length})</h2>
           {imports.length === 0 ? (
             <p className="empty-subtext">No observation imports stored yet for this profile.</p>
           ) : (

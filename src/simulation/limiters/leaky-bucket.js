@@ -19,6 +19,8 @@ export class LeakyBucketLimiter extends BaseLimiter {
     super('leaky-bucket', { maxQueueSize, leakRatePerSecond });
 
     this.serviceIntervalMs = serviceIntervalMs;
+    this.queueOriginMs = null;
+    this.scheduledCount = 0;
     this.completionTimesMs = [];
     this.firstQueuedIndex = 0;
   }
@@ -48,12 +50,16 @@ export class LeakyBucketLimiter extends BaseLimiter {
     const lastCompletionMs = queueDepth === 0
       ? timestampMs
       : this.completionTimesMs[this.completionTimesMs.length - 1];
-    const estimatedCompletionTimeMs = lastCompletionMs + this.serviceIntervalMs;
-    if (!Number.isFinite(estimatedCompletionTimeMs) || estimatedCompletionTimeMs <= lastCompletionMs) {
+    const originMs = queueDepth === 0 ? timestampMs : this.queueOriginMs;
+    const position = queueDepth === 0 ? 1 : this.scheduledCount + 1;
+    const estimatedCompletionTimeMs = originMs + position * 1000 / this.parameters.leakRatePerSecond;
+    if (!Number.isSafeInteger(position) || !Number.isFinite(estimatedCompletionTimeMs) || estimatedCompletionTimeMs <= lastCompletionMs) {
       throw new RangeError('Request completion timestamp cannot be represented as a later finite time');
     }
 
     this.firstQueuedIndex = compactConsumedPrefix(this.completionTimesMs, firstActiveIndex);
+    this.queueOriginMs = originMs;
+    this.scheduledCount = position;
     this.completionTimesMs.push(estimatedCompletionTimeMs);
     return {
       accepted: true,

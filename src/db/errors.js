@@ -12,6 +12,13 @@ export class DatabaseCapacityError extends Error {
   }
 }
 
+export class DatabaseAccountConflictError extends Error {
+  constructor() {
+    super('An account with this email address already exists');
+    this.name = 'DatabaseAccountConflictError';
+  }
+}
+
 export class DatabaseConfigurationError extends Error {
   constructor(message) {
     super(message);

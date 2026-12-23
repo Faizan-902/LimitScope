@@ -1,11 +1,13 @@
 const API_BASE = '/api/v1';
+export const SESSION_EXPIRED_EVENT = 'limitscope:session-expired';
 
 export class ApiError extends Error {
-  constructor(message, { status = 0, code = 'NETWORK_ERROR' } = {}) {
+  constructor(message, { status = 0, code = 'NETWORK_ERROR', retryAfter = null } = {}) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.code = code;
+    this.retryAfter = retryAfter;
   }
 }
 
@@ -24,9 +26,11 @@ function readCsrfCookie() {
   return null;
 }
 
-async function request(path, { method = 'GET', body, signal, headers = {} } = {}) {
+async function request(path, options = {}, refreshedToken = null) {
+  const { method = 'GET', body, signal, headers = {} } = options;
   let response;
-  const csrfToken = readCsrfCookie();
+  const sessionCookie = readCsrfCookie();
+  const csrfToken = refreshedToken ?? sessionCookie;
   const requestHeaders = {
     ...headers,
     ...(body === undefined ? {} : { 'content-type': 'application/json' }),
@@ -46,10 +50,18 @@ async function request(path, { method = 'GET', body, signal, headers = {} } = {}
     throw new ApiError('Cannot reach the LimitScope service. Check your connection and try again.', { code: 'SERVICE_UNAVAILABLE' });
   }
 
+  if (response.status === 204) return null;
+  if (response.status === 401 && !path.startsWith('/auth/') && typeof window !== 'undefined'
+    && sessionCookie === readCsrfCookie()) {
+    window.dispatchEvent(new Event(SESSION_EXPIRED_EVENT));
+  }
+  const retryAfter = response.status === 429 ? response.headers?.get?.('retry-after') ?? null : null;
+
   let payload;
   try {
     payload = await response.json();
-  } catch {
+  } catch (error) {
+    if (error?.name === 'AbortError') throw error;
     if (response.status === 502 || response.status === 503 || response.status === 504) {
       throw new ApiError('The LimitScope service is temporarily unavailable. Please try again shortly.', {
         status: response.status,
@@ -59,13 +71,30 @@ async function request(path, { method = 'GET', body, signal, headers = {} } = {}
     throw new ApiError('The API returned a response that was not valid JSON.', {
       status: response.status,
       code: 'INVALID_RESPONSE',
+      retryAfter,
     });
   }
 
   if (!response.ok) {
+    if (!refreshedToken && response.status === 403 && payload?.error?.code === 'CSRF_TOKEN_INVALID'
+      && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method.toUpperCase()) && readCsrfCookie() === csrfToken) {
+      let session;
+      try {
+        session = await request('/auth/me', { signal });
+      } catch (error) {
+        if (error?.name === 'AbortError') throw error;
+      }
+      const updated = session?.csrfToken;
+      const currentCookie = readCsrfCookie();
+      if (session?.authenticated === true && typeof updated === 'string' && updated
+        && (currentCookie === csrfToken || currentCookie === updated)) {
+        return request(path, options, updated);
+      }
+    }
     throw new ApiError(payload?.error?.message ?? `The API request failed (${response.status}).`, {
       status: response.status,
       code: payload?.error?.code ?? 'REQUEST_FAILED',
+      retryAfter,
     });
   }
 
@@ -101,6 +130,7 @@ export const api = Object.freeze({
   runBenchmark: (options) => request('/benchmarks', { method: 'POST', body: {}, ...options }),
   listBenchmarks: (limit = 20, options) => request(`/benchmarks?limit=${encodeURIComponent(limit)}`, options),
   getRecord: (kind, id, options) => request(`/${kind}/${encodeURIComponent(id)}`, options),
+  deleteRecord: (kind, id, options) => request(`/${kind}/${encodeURIComponent(id)}`, { method: 'DELETE', ...options }),
 
   // API Profiles, Inspection & Observations
   listApiProfiles: (options) => request('/api-profiles', options),
@@ -113,6 +143,7 @@ export const api = Object.freeze({
   previewObservations: (id, body, options) => request(`/api-profiles/${encodeURIComponent(id)}/import-preview`, { method: 'POST', body, ...options }),
   importObservations: (id, body, options) => request(`/api-profiles/${encodeURIComponent(id)}/imports`, { method: 'POST', body, ...options }),
   getObservationImport: (id, options) => request(`/observation-imports/${encodeURIComponent(id)}`, options),
+  deleteObservationImport: (id, options) => request(`/observation-imports/${encodeURIComponent(id)}`, { method: 'DELETE', ...options }),
 
   // Client Policy Advisor, Simulation & Comparison
   generatePolicy: (id, body, options) => request(`/api-profiles/${encodeURIComponent(id)}/policy`, { method: 'POST', body, ...options }),

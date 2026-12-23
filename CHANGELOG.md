@@ -27,11 +27,10 @@
 
 ### Validation
 
-- Six migrations applied to a fresh disposable database on the local PostgreSQL 18.6 server; GitHub CI separately verifies PostgreSQL 16.
-- Backend suite: 344 tests passed, zero failures or skips. This includes the synthetic E2E tests.
-- Separate PostgreSQL integration suite: 9 passed. Separate synthetic E2E invocation: 111 passed.
-- Frontend suite: 60 passed. ESLint, production build, and whitespace checks passed.
+- Seven migrations applied on fresh PostgreSQL 16. Prisma reported no schema drift.
+- Backend: 271 passed. PostgreSQL integration: 16 passed. Synthetic E2E: 111 passed. Frontend: 84 passed. Zero skips.
+- Lint, production build, and whitespace checks passed on Node 22.13.0 and Node 24.22.3.
 - Dependency audit: zero reported vulnerabilities. Eleven deterministic benchmark fixtures completed.
 - Local responsive and navigation checks were performed in the preceding UI iteration; these do not establish full WCAG conformance or verify production providers.
 
-Production deployment and external authentication delivery require separate live verification.
+The protected Preview still needs its runtime database configuration and SMTP authentication corrected before production promotion.

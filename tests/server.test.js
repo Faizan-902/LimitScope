@@ -10,7 +10,7 @@ import { DatabaseCapacityError, DatabaseOperationError } from '../src/db/errors.
 import { generateTrace } from '../src/simulation/index.js';
 import { buildObservableTrace } from '../src/simulation/observable-trace.js';
 import { IMPORT_LIMITS, normalizeImport } from '../src/server/observations.js';
-import { createRequestGuards } from '../src/server/security.js';
+import { createRequestGuards, resolveClientIp } from '../src/server/security.js';
 import { createSharedRateLimitStore } from '../src/server/auth/rate-limit-store.js';
 
 // Analysis routes are authenticated; these tests use a fixture identity unless
@@ -264,7 +264,7 @@ test('health, simulation, inference, experiment, and benchmark routes return per
     assert.equal(health.headers.get('x-powered-by'), null);
     assert.ok(health.headers.get('content-security-policy'));
     assert.equal(health.headers.get('x-content-type-options'), 'nosniff');
-    assert.ok(health.headers.get('strict-transport-security'));
+    assert.equal(health.headers.get('strict-transport-security'), null);
     assert.equal(health.headers.get('access-control-allow-origin'), null);
     assert.equal((await fetch(`${base}/ready`)).status, 200);
 
@@ -312,6 +312,52 @@ test('readiness reports database failure separately from process liveness', asyn
     const body = await response.json();
     assert.equal(body.error.code, 'DATABASE_UNAVAILABLE');
     assert.doesNotMatch(JSON.stringify(body), /stack|credential|postgres/i);
+  });
+});
+
+test('a closed observation HTTP response releases its in-progress lease acquisition', { timeout: 3000 }, async (t) => {
+  const previous = process.env.ENABLE_OUTBOUND_INSPECTION;
+  t.after(() => {
+    if (previous === undefined) delete process.env.ENABLE_OUTBOUND_INSPECTION;
+    else process.env.ENABLE_OUTBOUND_INSPECTION = previous;
+  });
+  process.env.ENABLE_OUTBOUND_INSPECTION = 'true';
+  const repository = fixtureRepository();
+  const profileId = '00000000-0000-4000-8000-000000000004';
+  const controller = new AbortController();
+  const acquiring = Promise.withResolvers();
+  const finishAcquire = Promise.withResolvers();
+  const closed = Promise.withResolvers();
+  const released = Promise.withResolvers();
+  const acquisitions = [];
+  repository.getApiProfile = async () => ({ userId: 'user-1', base_url: 'https://api.example.test' });
+  repository.acquireConcurrencyLease = async ({ leaseKey }) => {
+    acquisitions.push(leaseKey);
+    if (leaseKey !== 'global_outbound') return { allowed: false };
+    acquiring.resolve();
+    await finishAcquire.promise;
+    return { allowed: true, ownerToken: 'lease-owner' };
+  };
+  repository.releaseConcurrencyLease = async (lease) => { released.resolve(lease); };
+  await withApi({ repository, logEvent: (event) => { if (event.status === 499) closed.resolve(); } }, async (base) => {
+    const request = globalThis.fetch(`${base}/api-profiles/${profileId}/observe`, {
+      method: 'POST', signal: controller.signal,
+      headers: { authorization: 'Bearer mock-token', 'content-type': 'application/json' },
+      body: JSON.stringify({ authAck: true }),
+    });
+    const cancelled = assert.rejects(request, { name: 'AbortError' });
+    try {
+      await acquiring.promise;
+      controller.abort();
+      await cancelled;
+      await closed.promise;
+      finishAcquire.resolve();
+      assert.deepEqual(await released.promise, { leaseKey: 'global_outbound', ownerToken: 'lease-owner' });
+      assert.deepEqual(acquisitions, ['global_outbound']);
+    } finally {
+      finishAcquire.resolve();
+      controller.abort();
+    }
   });
 });
 
@@ -370,9 +416,17 @@ test('production static serving keeps API routes ahead of the SPA fallback', asy
   try {
     const page = await fetch(base, { headers: { accept: 'text/html' } });
     assert.equal(page.status, 200);
+    assert.equal(page.headers.get('strict-transport-security'), null);
+    assert.doesNotMatch(page.headers.get('content-security-policy'), /upgrade-insecure-requests/);
+    assert.equal(page.headers.get('cache-control'), 'no-cache');
     assert.match(await page.text(), /LimitScope test build/);
-    assert.equal((await fetch(`${base}/app.js`)).status, 200);
-    assert.deepEqual(await (await fetch(`${base}/api/v1/health`)).json(), { status: 'ok' });
+    const staticAsset = await fetch(`${base}/app.js`);
+    assert.equal(staticAsset.status, 200);
+    assert.equal(staticAsset.headers.get('cache-control'), 'public, max-age=3600');
+    assert.equal((await fetch(`${base}/index.html`)).headers.get('cache-control'), 'no-cache');
+    const health = await fetch(`${base}/api/v1/health`);
+    assert.equal(health.headers.get('cache-control'), 'no-store');
+    assert.deepEqual(await health.json(), { status: 'ok' });
     const unknownApi = await fetch(`${base}/api/v1/not-a-route`, { headers: { accept: 'text/html' } });
     assert.equal(unknownApi.status, 404);
     assert.match(unknownApi.headers.get('content-type'), /application\/json/);
@@ -388,7 +442,7 @@ test('rate limits ignore forwarded client IP headers and bound expensive operati
     general: { maxRequests: 20, windowMs: 60_000 },
     expensive: { maxRequests: 1, windowMs: 60_000 },
   } }, async (base) => {
-    const request = (forwardedFor) => fetch(`${base}/simulations`, {
+    const request = (forwardedFor, path = '/simulations') => fetch(`${base}${path}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-forwarded-for': forwardedFor },
       body: JSON.stringify({
@@ -401,6 +455,9 @@ test('rate limits ignore forwarded client IP headers and bound expensive operati
     assert.equal(limited.status, 429);
     assert.equal(limited.headers.get('retry-after'), '60');
     assert.equal((await limited.json()).error.code, 'RATE_LIMITED');
+    for (const path of ['/Simulations/', '/api-profiles/id/import-preview', '/api-profiles/id/policy', '/api-profiles/id/simulate-policy']) {
+      assert.equal((await request('203.0.113.8', path)).status, 429, path);
+    }
   });
 });
 
@@ -408,10 +465,11 @@ test('general per-peer rate limits also cover read-only API requests', async () 
   await withApi({ repository: fixtureRepository(), requestGuardOptions: {
     general: { maxRequests: 1, windowMs: 60_000 },
   } }, async (base) => {
-    assert.equal((await fetch(`${base}/health`)).status, 200);
-    const limited = await fetch(`${base}/health`);
+    assert.equal((await fetch(`${base}/auth/me`)).status, 200);
+    const limited = await fetch(`${base}/auth/me`);
     assert.equal(limited.status, 429);
     assert.equal((await limited.json()).error.code, 'RATE_LIMITED');
+    assert.equal((await fetch(`${base}/health`)).status, 200);
   });
 });
 
@@ -429,7 +487,7 @@ test('shared API request guards enforce one counter across instances and fail cl
   };
   const makeGuards = (source = repository) => createRequestGuards({
     general: { maxRequests: 2, windowMs: 60_000 },
-    rateLimitStore: createSharedRateLimitStore({ repository: source, scopeType: 'api_rate_limit', pruneIntervalMs: 1_000_000 }),
+    rateLimitStore: createSharedRateLimitStore({ repository: source, scopeType: 'api_rate_limit' }),
   });
   const request = { method: 'GET', path: '/health', socket: { remoteAddress: '127.0.0.1' }, app: { get: () => false } };
   const run = async (guards) => {
@@ -473,6 +531,59 @@ test('storage-cap failures return a clear service-unavailable response', async (
 test('Express proxy trust remains disabled unless explicitly enabled', () => {
   assert.equal(createApp().get('trust proxy'), false);
   assert.equal(createApp({ trustProxy: true }).get('trust proxy'), 1);
+});
+
+test('client identity normalizes IPs and falls back to the peer for invalid forwarded data', () => {
+  const request = {
+    app: { get: () => true },
+    socket: { remoteAddress: '::ffff:127.0.0.1' },
+    ip: 'invalid-forwarded-address',
+  };
+  assert.equal(resolveClientIp(request), '127.0.0.1');
+  assert.equal(resolveClientIp({ ...request, ip: '2001:0DB8:0:0:0:0:0:1' }), '2001:db8::1');
+  assert.equal(resolveClientIp({ ...request, ip: 'fe80::1%en0' }), '127.0.0.1');
+});
+
+test('inspection requires a verified user and audits authorized requests even when disabled', async (t) => {
+  const previous = process.env.ENABLE_OUTBOUND_INSPECTION;
+  delete process.env.ENABLE_OUTBOUND_INSPECTION;
+  t.after(() => {
+    if (previous === undefined) delete process.env.ENABLE_OUTBOUND_INSPECTION;
+    else process.env.ENABLE_OUTBOUND_INSPECTION = previous;
+  });
+  const repository = fixtureRepository();
+  const profileId = '42a9715e-b1cc-42c3-8169-436efdf7b038';
+  repository.tables.profiles.set(profileId, {
+    id: profileId, userId: 'user-1', base_url: 'https://api.example.test/private',
+  });
+  let emailVerified = false;
+  const events = [];
+  const findSession = repository.findSessionByHash;
+  repository.findSessionByHash = async () => {
+    const session = await findSession();
+    session.user.emailVerified = emailVerified;
+    return session;
+  };
+  repository.recordAuditEvent = async (event) => { events.push(event); };
+  await withApi({ repository }, async (base) => {
+    for (const suffix of ['inspect', 'observe']) {
+      const invoke = () => jsonRequest(base, `/api-profiles/${profileId}/${suffix}`, { authAck: true }, {
+        headers: { authorization: 'Bearer fixture' },
+      });
+      emailVerified = false;
+      const denied = await invoke();
+      assert.equal(denied.status, 403);
+      assert.equal((await denied.json()).error.code, 'EMAIL_VERIFICATION_REQUIRED');
+      emailVerified = true;
+      const disabled = await invoke();
+      assert.equal(disabled.status, 403);
+      assert.equal((await disabled.json()).error.code, 'OUTBOUND_INSPECTION_DISABLED');
+    }
+  });
+  assert.deepEqual(events.map(({ action, userId, details }) => ({ action, userId, details })), [
+    { action: 'inspection.one_shot', userId: 'user-1', details: { outcome: 'rejected', code: 'OUTBOUND_INSPECTION_DISABLED' } },
+    { action: 'inspection.observation', userId: 'user-1', details: { outcome: 'rejected', code: 'OUTBOUND_INSPECTION_DISABLED' } },
+  ]);
 });
 
 test('trusted proxy mode keys rate limits on the forwarded client address', async () => {
@@ -693,4 +804,31 @@ test('CSV observation import strips UTF-8 BOM', () => {
   assert.equal(result.records.length, 2);
   assert.deepEqual(result.trace.observations.map((item) => item.timestampMs), [0, 100]);
   assert.deepEqual(result.trace.observations.map((item) => item.accepted), [true, false]);
+});
+
+test('observation imports trim surrounding text and reject impossible calendar dates', () => {
+  const imported = normalizeImport('timestamp,accepted\n 2024-02-29T12:00:00+05:30 , true \n', { format: 'csv' });
+  assert.equal(imported.records[0].accepted, true);
+  for (const timestamp of ['2026-02-31T00:00:00Z', '2026-02-29T00:00:00Z', '2024-02-29T24:00:00Z']) {
+    assert.throws(() => normalizeImport(JSON.stringify([{ timestamp, accepted: true }]), { format: 'json' }), /invalid timestamp/i);
+  }
+});
+
+test('CSV imports reject case-duplicate headers and report the physical line after blanks and multiline cells', () => {
+  assert.throws(() => normalizeImport('timestamp,status,Status\n0,200,429', { format: 'csv' }), /unique/i);
+  const prefix = '\r\ntimestamp,status,note\r\n0,200,"line one\r\nline two"\r\n\r\n';
+  assert.throws(() => normalizeImport(`${prefix}1,wrong,`, { format: 'csv' }), /CSV row 6.*invalid HTTP status/);
+  assert.throws(() => normalizeImport(`${prefix}1,429,,extra`, { format: 'csv' }), /CSV row 6.*more fields/);
+});
+
+test('JSON imports accept a BOM and safe numeric header evidence while redacting credential patterns', () => {
+  const options = { format: 'json' };
+  const records = [{ timestamp: 0, status: 200, headers: { 'Retry-After': 0, 'RateLimit-Limit': 60, 'RateLimit-Reset': 'refresh_token=sample', 'X-RateLimit-Reset': 'Basic sample' } }];
+  const imported = normalizeImport(`\uFEFF${JSON.stringify(records)}`, options);
+  assert.deepEqual(imported.records[0].headers, { 'retry-after': '0', 'ratelimit-limit': '60' });
+  for (const requestId of ['Token sample', 'secret=sample', 'password=sample', 'id_token=sample', 'sample\0']) {
+    assert.throws(() => normalizeImport(JSON.stringify([{ timestamp: 0, accepted: true, requestId }]), options), /invalid or credential-like/);
+  }
+  assert.throws(() => normalizeImport(undefined, options), /required.*text/i);
+  assert.throws(() => normalizeImport('', options), /required.*text/i);
 });

@@ -3,6 +3,17 @@ import test from 'node:test';
 import { generateClientPolicy, restoreClientPolicy, RECOMMENDATION_TAGS } from '../src/simulation/client-policy.js';
 import { simulatePolicy } from '../src/simulation/policy-simulator.js';
 
+test('policy generation uses explicit metadata from the caller and otherwise produces stable output', () => {
+  const generatedAt = '2026-11-30T00:00:00.000Z';
+  const policy = generateClientPolicy({ generatedAt });
+  assert.equal(policy.exportJson.generatedAt, generatedAt);
+  assert.ok(policy.markdownReport.includes(generatedAt));
+  const undated = generateClientPolicy();
+  assert.equal(undated.exportJson.generatedAt, null);
+  assert.equal(undated.markdownReport.includes('**Generated:**'), false);
+  assert.deepEqual(undated, generateClientPolicy());
+});
+
 test('Client Policy Advisor: Generates evidence-based recommendations and model-specific advice', () => {
   const inferenceResult = {
     bestCandidates: [
@@ -191,6 +202,65 @@ test('a saved policy restores the fields needed for display and simulation', asy
   assert.deepEqual(restored.modelGuidance, original.modelGuidance);
 });
 
+test('saved policy settings require bounded integers before interpolation', () => {
+  assert.throws(() => restoreClientPolicy(null), /Saved policy/);
+  const original = generateClientPolicy();
+  for (const value of ['100', 0, 1.25, Number.MAX_SAFE_INTEGER]) {
+    const recommendations = { ...original.recommendations, suggestedIntervalMs: { value } };
+    assert.throws(() => restoreClientPolicy({ recommendations }), /suggestedIntervalMs/);
+  }
+  const legacy = { ...original.recommendations, cooldownMs: { value: 2000.25 } };
+  assert.equal(restoreClientPolicy({ recommendations: legacy }).cooldownMs, 2001);
+});
+
+test('generated client handles defaults, optional response fields, and client shutdown', async () => {
+  const { RateLimitedApiClient } = await import(`data:text/javascript,${encodeURIComponent(generateClientPolicy().clientCodeSnippet)}`);
+  const client = new RateLimitedApiClient();
+  let calls = 0;
+  client.intervalMs = 1;
+  client.cooldownMs = 0;
+  client.fetchFn = function (path, options) {
+    assert.equal(this, undefined);
+    assert.equal(path, '/');
+    assert.deepEqual(options, {});
+    if (++calls === 1) return { status: 429 };
+    return null;
+  };
+  assert.equal(await client.request('/', null), null);
+  assert.equal(calls, 2);
+  assert.equal(client._retryAfterMs('Infinity'), null);
+  client.destroy();
+  await assert.rejects(client.request('/'), /Client destroyed/);
+});
+
+test('generated client rejects a response processing failure and drains the next item', async () => {
+  const { RateLimitedApiClient } = await import(`data:text/javascript,${encodeURIComponent(generateClientPolicy().clientCodeSnippet)}`);
+  let calls = 0;
+  const client = new RateLimitedApiClient({ fetchFn: async () => ++calls === 1
+    ? { status: 429, headers: { get() { throw new Error('invalid headers'); } } }
+    : { status: 200 } });
+  client.intervalMs = 1;
+  const failure = assert.rejects(client.request('/first'), /invalid headers/);
+  const second = client.request('/second');
+  await failure;
+  assert.equal((await second).status, 200);
+});
+
+test('policy exports specific tied configurations and conservative timing', () => {
+  const bestCandidates = [
+    { model: 'sliding-counter', parameters: { limit: 1, windowMs: 250 } },
+    { model: 'fixed-window', parameters: { limit: 20, windowMs: 2500 } },
+  ];
+  const policy = generateClientPolicy({ profile: null, inferenceResult: { bestCandidates } });
+  assert.equal(policy.suggestedIntervalMs, 500);
+  assert.equal(policy.cooldownMs, 2500);
+  assert.deepEqual(policy.exportJson.tiedCandidates, bestCandidates);
+  const subSecond = generateClientPolicy({ inferenceResult: { bestCandidates: [bestCandidates[0]] }, latestSnapshot: { extractedLimits: { retryAfterSeconds: 0 } } });
+  assert.match(subSecond.recommendations.safeRequestBudget.unit, /250ms/);
+  assert.equal(subSecond.cooldownMs, 0);
+  assert.equal(subSecond.recommendations.cooldownMs.tag, RECOMMENDATION_TAGS.EVIDENCE_SUPPORTED);
+});
+
 test('generated client enforces a bounded queue and shared 429 cooldown', async () => {
   const generated = generateClientPolicy();
   const { RateLimitedApiClient } = await import(`data:text/javascript,${encodeURIComponent(generated.clientCodeSnippet)}`);
@@ -327,7 +397,7 @@ test('client snippet lifecycle: destroy() halts client, clears timer, and reject
 
   await assert.rejects(req2, /Client destroyed/);
   await assert.rejects(req3, /Client destroyed/);
-  await assert.rejects(client.request('/fourth'), /halted/);
+  await assert.rejects(client.request('/fourth'), /Client destroyed/);
 
   releaseFirst({ status: 200, headers: new Headers() });
   assert.equal((await req1).status, 200);

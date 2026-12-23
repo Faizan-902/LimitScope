@@ -5,10 +5,11 @@ import { EventEmitter } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import { isDisallowedIp, validateTargetUrl, secureFetch } from '../src/server/inspection/network-guard.js';
 import { extractRateLimitHeaders, performControlledObservationRun, performOneShotInspection } from '../src/server/inspection/inspector.js';
-import { getDayWindowStart, getHourWindowStart, reserveOutboundBudget, getOutboundConcurrencyState } from '../src/server/inspection/budget-guard.js';
+import { acquireOutboundSlot, getDayWindowStart, getHourWindowStart, reserveOutboundBudget, getOutboundConcurrencyState } from '../src/server/inspection/budget-guard.js';
 import { getPrismaClient, disconnectPrisma } from '../src/db/prisma.js';
 import { createRepositories } from '../src/db/repositories.js';
 import { requireTestDatabase } from './support/test-database.js';
+import { ApiError } from '../src/server/errors.js';
 
 test('controlled observations exclude indeterminate HTTP responses and never persist empty traces', async () => {
   const previous = process.env.ENABLE_OUTBOUND_INSPECTION;
@@ -18,7 +19,7 @@ test('controlled observations exclude indeterminate HTTP responses and never per
   let releases = 0;
   const saved = [];
   const repository = { async createObservationImport(value) { saved.push(value); return { id: value.id, created_at: 'now' }; } };
-  const options = { profileId: 'profile', targetUrl: 'https://api.example.com', authAck: true, requestCount: 2 };
+  const options = { profileId: 'profile', userId: 'test-user', targetUrl: 'https://api.example.com', authAck: true, requestCount: 2 };
   const dependencies = {
     reserveBudget: async () => {}, acquireSlot: async () => async () => { releases += 1; }, wait: async () => {},
   };
@@ -31,7 +32,11 @@ test('controlled observations exclude indeterminate HTTP responses and never per
     }
     const failure = await performControlledObservationRun(repository, options, { ...dependencies, fetchTarget: async () => { throw new Error('connection failed'); } });
     assert.equal(failure.trace, null);
-    assert.match(failure.stopReason, /connection failed/);
+    assert.equal(failure.stopReason, 'Outbound inspection request failed; observation run stopped');
+    await assert.rejects(performControlledObservationRun(repository, options, {
+      ...dependencies,
+      fetchTarget: async () => { throw new ApiError(403, 'SSRF_BLOCKED_IP', 'Destination blocked'); },
+    }), { status: 403, code: 'SSRF_BLOCKED_IP' });
     assert.equal(saved.length, 0);
 
     let index = 0;
@@ -41,7 +46,7 @@ test('controlled observations exclude indeterminate HTTP responses and never per
 
     const limited = await performControlledObservationRun(repository, options, { ...dependencies, fetchTarget: async () => ({ statusCode: 429, headers: {} }) });
     assert.equal(limited.trace.observations[0].accepted, false);
-    assert.equal(releases, 7);
+    assert.equal(releases, 8);
   } finally {
     if (previous === undefined) delete process.env.ENABLE_OUTBOUND_INSPECTION; else process.env.ENABLE_OUTBOUND_INSPECTION = previous;
     if (previousMode === undefined) delete process.env.LIMITSCOPE_ACCESS_MODE; else process.env.LIMITSCOPE_ACCESS_MODE = previousMode;
@@ -63,7 +68,7 @@ test('observation run saves partial evidence and sends no further request after 
   const repository = { async createObservationImport(value) { saved.push(value); return { id: value.id, created_at: 'now' }; } };
   try {
     const result = await performControlledObservationRun(repository, {
-      profileId: 'profile', targetUrl: 'https://api.example.test/', authAck: true, requestCount: 2,
+      profileId: 'profile', userId: 'test-user', targetUrl: 'https://api.example.test/', authAck: true, requestCount: 2,
     }, {
       reserveBudget: async () => {}, acquireSlot: async () => release, wait: async () => {},
       fetchTarget: async () => { fetches += 1; return { statusCode: 200, headers: {} }; },
@@ -91,7 +96,7 @@ test('lease loss before the first observation returns an error without saving an
     await assert.rejects(performControlledObservationRun({
       async createObservationImport() { saves += 1; },
     }, {
-      profileId: 'profile', targetUrl: 'https://api.example.test/', authAck: true, requestCount: 2,
+      profileId: 'profile', userId: 'test-user', targetUrl: 'https://api.example.test/', authAck: true, requestCount: 2,
     }, {
       reserveBudget: async () => {}, acquireSlot: async () => release, wait: async () => {},
       fetchTarget: async () => { fetches += 1; return { statusCode: 200, headers: {} }; },
@@ -115,7 +120,7 @@ test('observation timestamps measure actual request starts after lease checks', 
   const repository = { async createObservationImport(value) { return { id: value.id, created_at: 'now' }; } };
   try {
     const result = await performControlledObservationRun(repository, {
-      profileId: 'profile', targetUrl: 'https://api.example.test/', authAck: true, requestCount: 2,
+      profileId: 'profile', userId: 'test-user', targetUrl: 'https://api.example.test/', authAck: true, requestCount: 2,
     }, {
       reserveBudget: async () => {}, acquireSlot: async () => release,
       wait: async (ms) => { clock += ms; }, now: () => clock,
@@ -133,7 +138,7 @@ test('observation run rejects unsafe scheduling before reserving or fetching', a
   process.env.ENABLE_OUTBOUND_INSPECTION = 'true';
   let called = 0;
   const dependencies = { reserveBudget: async () => { called++; }, acquireSlot: async () => { called++; return async () => {}; }, fetchTarget: async () => { called++; } };
-  const base = { profileId: 'profile', targetUrl: 'https://api.example.com', authAck: true };
+  const base = { profileId: 'profile', userId: 'test-user', targetUrl: 'https://api.example.com', authAck: true };
   try {
     for (const requestCount of [NaN, Infinity, 1, 26, 2.5, '5']) {
       await assert.rejects(performControlledObservationRun({}, { ...base, requestCount }, dependencies), { code: 'INVALID_OBSERVATION_COUNT' });
@@ -159,7 +164,7 @@ test('denied outbound slots do not consume inspection quota', async () => {
     async checkAndReserveBudgetBatch() { reservations += 1; return { allowed: true }; },
     async acquireConcurrencyLease() { return { allowed: false }; },
   };
-  const options = { profileId: 'profile', targetUrl: 'https://api.example.test/', authAck: true };
+  const options = { profileId: 'profile', userId: 'test-user', targetUrl: 'https://api.example.test/', authAck: true };
   try {
     await assert.rejects(performOneShotInspection(repository, options), { code: 'CONCURRENCY_LIMIT_EXCEEDED' });
     await assert.rejects(performControlledObservationRun(repository, { ...options, requestCount: 2 }, {
@@ -188,7 +193,7 @@ test('quota rejection releases acquired outbound slots', async () => {
       return { allowed: false, failedCheck: { scopeType: 'global', scopeKey: 'global', windowType: 'hour', limit: 60 }, current: 60 };
     },
   };
-  const options = { profileId: 'profile', targetUrl: 'https://api.example.test/', authAck: true };
+  const options = { profileId: 'profile', userId: 'test-user', targetUrl: 'https://api.example.test/', authAck: true };
   try {
     await assert.rejects(performOneShotInspection(repository, options), { code: 'OUTBOUND_BUDGET_EXHAUSTED' });
     assert.equal(released, 1);
@@ -212,7 +217,7 @@ test('budget reservation delay is excluded from observation timestamps', async (
   const repository = { async createObservationImport(value) { return { id: value.id, created_at: 'now' }; } };
   try {
     const result = await performControlledObservationRun(repository, {
-      profileId: 'profile', targetUrl: 'https://api.example.test/', authAck: true,
+      profileId: 'profile', userId: 'test-user', targetUrl: 'https://api.example.test/', authAck: true,
       requestCount: 2, interArrivalMs: 2000,
     }, {
       now: () => time,
@@ -241,7 +246,7 @@ test('Vercel observation schedules fit the configured execution budget and stop 
   let calls = 0;
   let time = 0;
   const repository = { async createObservationImport(value) { return { id: value.id, created_at: 'now' }; } };
-  const options = { profileId: 'profile', targetUrl: 'https://api.example.com', authAck: true };
+  const options = { profileId: 'profile', userId: 'test-user', targetUrl: 'https://api.example.com', authAck: true };
   const dependencies = {
     now: () => time,
     reserveBudget: async () => {},
@@ -252,6 +257,9 @@ test('Vercel observation schedules fit the configured execution budget and stop 
   try {
     const vercelConfig = JSON.parse(await readFile(new URL('../vercel.json', import.meta.url), 'utf8'));
     assert.equal(vercelConfig.functions['api/index.js'].maxDuration, 300);
+    delete process.env.VERCEL;
+    await assert.rejects(performControlledObservationRun(repository, { ...options, requestCount: 25, interArrivalMs: 10_000 }, dependencies), { code: 'OBSERVATION_SCHEDULE_TOO_LONG' });
+    process.env.VERCEL = '1';
     await assert.rejects(performControlledObservationRun(repository, { ...options, requestCount: 25, interArrivalMs: 10_000 }, dependencies), { code: 'OBSERVATION_SCHEDULE_TOO_LONG' });
     assert.equal(calls, 0);
     const result = await performControlledObservationRun(repository, { ...options, requestCount: 25, interArrivalMs: 2_000 }, dependencies);
@@ -276,6 +284,76 @@ test('Vercel observation schedules fit the configured execution budget and stop 
       if (value === undefined) delete process.env[key]; else process.env[key] = value;
     }
   }
+});
+
+test('cancelled observation releases its slot without another request or a saved import', async () => {
+  const previous = process.env.ENABLE_OUTBOUND_INSPECTION;
+  process.env.ENABLE_OUTBOUND_INSPECTION = 'true';
+  const controller = new AbortController();
+  let calls = 0;
+  let releases = 0;
+  try {
+    await assert.rejects(performControlledObservationRun({
+      async createObservationImport() { assert.fail('cancelled run should not save'); },
+    }, { profileId: 'profile', userId: 'test-user', targetUrl: 'https://api.example.test/', authAck: true, requestCount: 2, signal: controller.signal }, {
+      reserveBudget: async () => {},
+      acquireSlot: async () => async () => { releases += 1; },
+      fetchTarget: async () => { calls += 1; return { statusCode: 200, headers: {} }; },
+      wait: async () => controller.abort(),
+    }), { name: 'AbortError' });
+    assert.equal(calls, 1);
+    assert.equal(releases, 1);
+  } finally {
+    if (previous === undefined) delete process.env.ENABLE_OUTBOUND_INSPECTION; else process.env.ENABLE_OUTBOUND_INSPECTION = previous;
+  }
+});
+
+test('cancellation destroys an in-flight inspection request', async () => {
+  const controller = new AbortController();
+  let destroyed = false;
+  await assert.rejects(secureFetch('https://api.example.test/', { signal: controller.signal, timeoutMs: 30 }, {
+    resolveHost: async () => ['1.1.1.1'],
+    requestImpl() {
+      const request = new EventEmitter();
+      request.end = () => controller.abort();
+      request.destroy = () => { destroyed = true; };
+      return request;
+    },
+  }), { name: 'AbortError' });
+  assert.equal(destroyed, true);
+});
+
+test('cancellation clears a queued inspection before it can take a slot', async () => {
+  const release = await acquireOutboundSlot();
+  const controller = new AbortController();
+  try {
+    const queued = acquireOutboundSlot({ signal: controller.signal, timeoutMs: 100 });
+    const cancelled = assert.rejects(queued, { name: 'AbortError' });
+    controller.abort();
+    await cancelled;
+    const next = acquireOutboundSlot();
+    await release();
+    await (await next)();
+  } finally {
+    await release();
+  }
+});
+
+test('cancelled DNS lookup cannot start inspection transport after resolving', async () => {
+  const controller = new AbortController();
+  let finishDns;
+  const dnsResult = new Promise((resolve) => { finishDns = resolve; });
+  let requests = 0;
+  const pending = secureFetch('https://api.example.test/', { signal: controller.signal }, {
+    resolveHost: () => dnsResult,
+    requestImpl: () => { requests += 1; throw new Error('request must not start'); },
+  });
+  await Promise.resolve();
+  controller.abort();
+  await assert.rejects(pending, { name: 'AbortError' });
+  finishDns(['1.1.1.1']);
+  await Promise.resolve();
+  assert.equal(requests, 0);
 });
 
 test('SSRF Protection: Rejects private, loopback, link-local, and cloud metadata IPs', () => {
@@ -313,6 +391,8 @@ test('SSRF Protection: Rejects private, loopback, link-local, and cloud metadata
   assert.equal(isDisallowedIp('::1'), true);
   assert.equal(isDisallowedIp('::'), true);
   assert.equal(isDisallowedIp('fe80::1'), true);
+  assert.equal(isDisallowedIp('fe80::1%eth0'), true);
+  assert.equal(isDisallowedIp('2001:20::1'), true);
   assert.equal(isDisallowedIp('fc00::1'), true);
   assert.equal(isDisallowedIp('fd12:3456:789a:1::1'), true);
   assert.equal(isDisallowedIp('::ffff:127.0.0.1'), true);
@@ -393,21 +473,72 @@ test('outbound request includes an allowed non-default port in the Host header',
   });
   assert.equal(options.host, '8.8.8.8');
   assert.equal(options.servername, 'api.example.test');
+  assert.equal(options.agent.options.keepAlive, false);
+  assert.equal(options.rejectUnauthorized, true);
   assert.equal(options.headers.Host, 'api.example.test:8443');
   assert.equal(options.path, '/v1/limits?scope=read&limit=2');
   await secureFetch('https://[2606:4700:4700::1111]/v1', {}, {
     resolveHost: async () => ['2606:4700:4700::1111'], requestImpl,
   });
   assert.equal(options.headers.Host, '[2606:4700:4700::1111]');
+  assert.equal(Object.hasOwn(options, 'servername'), false);
   await secureFetch('https://[2606:4700:4700::1111]:8443/v1', {}, {
     resolveHost: async () => ['2606:4700:4700::1111'], requestImpl,
   });
   assert.equal(options.headers.Host, '[2606:4700:4700::1111]:8443');
 });
 
+test('inspection tries the next validated address after a connection could not be opened', async () => {
+  const addresses = ['2606:4700:4700::1111', '1.1.1.1'];
+  const attempted = [];
+  const result = await secureFetch('https://api.example.test/', {}, {
+    resolveHost: async () => addresses,
+    requestImpl(options, respond) {
+      attempted.push(options.host);
+      const req = new EventEmitter();
+      req.destroy = () => {};
+      req.end = () => {
+        if (options.host === addresses[0]) {
+          req.emit('error', Object.assign(new Error('transport detail'), { code: 'ENETUNREACH' }));
+          return;
+        }
+        const res = Object.assign(new EventEmitter(), { headers: {}, statusCode: 200 });
+        respond(res);
+        res.emit('end');
+      };
+      return req;
+    },
+  });
+  assert.equal(result.statusCode, 200);
+  assert.deepEqual(attempted, addresses);
+});
+
+test('inspection transport does not expose low-level resolver errors', async () => {
+  await assert.rejects(secureFetch('https://api.example.test/', {}, {
+    async resolveHost() { throw new Error('internal resolver detail'); },
+    requestImpl() { assert.fail('transport should not run'); },
+  }), { code: 'DNS_RESOLUTION_FAILED', message: 'Target hostname could not be resolved' });
+});
+
+test('inspection never retries or reveals certificate errors', async () => {
+  let attempts = 0;
+  await assert.rejects(secureFetch('https://api.example.test/', {}, {
+    resolveHost: async () => ['1.1.1.1', '8.8.8.8'],
+    requestImpl() {
+      attempts += 1;
+      const req = new EventEmitter();
+      req.destroy = () => {};
+      req.end = () => req.emit('error', Object.assign(new Error('internal certificate detail'), { code: 'ERR_TLS_CERT_ALTNAME_INVALID' }));
+      return req;
+    },
+  }), { code: 'REQUEST_FAILED', message: 'Outbound inspection request failed' });
+  assert.equal(attempts, 1);
+});
+
 test('outbound response abort settles and preserves the response size error', async () => {
-  for (const event of ['aborted', 'oversized']) {
+  for (const event of ['aborted', 'close', 'oversized']) {
     let response;
+    let destroyed = false;
     const requestImpl = (_options, onResponse) => {
       const request = new EventEmitter();
       request.end = () => {
@@ -415,16 +546,18 @@ test('outbound response abort settles and preserves the response size error', as
         response.headers = {};
         response.statusCode = 200;
         onResponse(response);
-        if (event === 'aborted') response.emit('aborted');
+        if (event !== 'oversized') response.emit(event);
         else response.emit('data', Buffer.alloc(8));
       };
-      request.destroy = (error) => request.emit('error', error);
+      request.destroy = () => { destroyed = true; };
       return request;
     };
     const result = secureFetch('https://api.example.test/', { maxBytes: 4 }, {
       resolveHost: async () => ['8.8.8.8'], requestImpl,
     });
-    await assert.rejects(result, { code: event === 'aborted' ? 'RESPONSE_ABORTED' : 'RESPONSE_TOO_LARGE' });
+    const codes = { aborted: 'RESPONSE_ABORTED', close: 'RESPONSE_CLOSED', oversized: 'RESPONSE_TOO_LARGE' };
+    await assert.rejects(result, { code: codes[event] });
+    assert.equal(destroyed, true);
     response.emit('close');
   }
 });
@@ -463,6 +596,7 @@ test('SSRF Protection: Target URL syntax, protocol and port validation', () => {
   // Localhost names blocked
   assert.throws(() => validateTargetUrl('https://localhost:443/v1'), (err) => err.code === 'SSRF_BLOCKED_HOST');
   assert.throws(() => validateTargetUrl('https://internal.local:443/v1'), (err) => err.code === 'SSRF_BLOCKED_HOST');
+  assert.equal(validateTargetUrl('https://api.example.test./').hostname, 'api.example.test');
 
   // Valid HTTPS URL on port 443 and 8443 allowed
   const valid443 = validateTargetUrl('https://api.example.com/v1/users');
@@ -524,16 +658,16 @@ test('Anti-DDoS: Persistent budget enforcement and quota exhaustion', async (t) 
 
   try {
     // 1. Reserve within limit succeeds
-    const res1 = await reserveOutboundBudget(repository, { profileId, host, count: 5, now: testNow });
+    const res1 = await reserveOutboundBudget(repository, { profileId, userId: profileId, host, count: 5, now: testNow });
     assert.equal(res1.success, true);
 
     // 2. Further reservations succeed up to limit
-    const res2 = await reserveOutboundBudget(repository, { profileId, host, count: 20, now: testNow });
+    const res2 = await reserveOutboundBudget(repository, { profileId, userId: profileId, host, count: 20, now: testNow });
     assert.equal(res2.success, true);
 
     // 3. Exceeding 30 per profile / host per hour fails closed
     await assert.rejects(
-      reserveOutboundBudget(repository, { profileId, host, count: 10, now: testNow }),
+      reserveOutboundBudget(repository, { profileId, userId: profileId, host, count: 10, now: testNow }),
       /Outbound request quota exhausted/,
     );
   } finally {
@@ -543,6 +677,7 @@ test('Anti-DDoS: Persistent budget enforcement and quota exhaustion', async (t) 
       where: {
         OR: [
           { scopeType: 'profile', scopeKey: profileId },
+          { scopeType: 'user', scopeKey: profileId },
           { scopeType: 'host', scopeKey: host },
           { scopeType: 'global', scopeKey: 'global', windowStart: { in: [hourStart, dayStart] } },
         ],

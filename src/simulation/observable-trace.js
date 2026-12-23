@@ -28,7 +28,13 @@ export function buildObservableTrace(trace) {
         alteredObservations: noise.alteredObservations,
       },
     },
-    observations: observations.map(({ requestId, timestampMs, accepted }) => ({ requestId, timestampMs, accepted })),
+    observations: observations.map((observation, index) => {
+      if (!observation || typeof observation !== 'object' || Array.isArray(observation)) {
+        throw new TypeError(`Observation ${index + 1} must be an object`);
+      }
+      const { requestId, timestampMs, accepted } = observation;
+      return { requestId, timestampMs, accepted };
+    }),
   };
 }
 

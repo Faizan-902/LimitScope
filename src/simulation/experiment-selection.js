@@ -168,15 +168,18 @@ function buildSchedules(trace, candidates, options) {
   const maxTimeMs = Math.min(TRACE_LIMITS.maxDurationMs, startMs + options.maxFollowUpDurationMs);
   if (!Number.isFinite(maxTimeMs)) throw new RangeError('Experiment horizon is not representable');
   const requestCount = options.requestsPerSchedule;
+  const scheduleLimit = Math.min(options.maxSchedules, EXPERIMENT_LIMITS.maxSchedules);
   const schedules = [{
     scheduleId: 'burst', type: 'burst', timestampsMs: Array(requestCount).fill(startMs),
   }];
   const steadyTimes = Array.from({ length: requestCount }, (_, index) => startMs + (index * options.steadySpacingMs));
-  if (steadyTimes.at(-1) > maxTimeMs) throw new RangeError('Steady schedule exceeds maxFollowUpDurationMs');
-  schedules.push({ scheduleId: 'steady', type: 'steady', timestampsMs: steadyTimes });
+  if (schedules.length < scheduleLimit && steadyTimes.at(-1) <= maxTimeMs) {
+    schedules.push({ scheduleId: 'steady', type: 'steady', timestampsMs: steadyTimes });
+  }
 
   const periods = [...new Set(candidates.flatMap(candidateIntervals))].sort((a, b) => a - b);
   for (const periodMs of periods) {
+    if (schedules.length >= scheduleLimit) break;
     if (!Number.isFinite(periodMs) || periodMs <= 0) continue;
     const epsilonMs = Math.min(options.boundaryEpsilonMs ?? 1, periodMs / 4);
     let boundaryMs;
@@ -193,9 +196,6 @@ function buildSchedules(trace, candidates, options) {
     if (timestampsMs.at(-1) > maxTimeMs) continue;
     const token = normalizedNumber(periodMs);
     schedules.push({ scheduleId: `boundary-${token}`, type: 'boundary', boundaryIntervalMs: periodMs, timestampsMs });
-  }
-  if (schedules.length > Math.min(options.maxSchedules, EXPERIMENT_LIMITS.maxSchedules)) {
-    throw new RangeError(`Generated ${schedules.length} schedules; limit is ${Math.min(options.maxSchedules, EXPERIMENT_LIMITS.maxSchedules)}`);
   }
   return schedules;
 }

@@ -249,6 +249,7 @@ test('Budget Accounting: In-memory simulation of batch atomicity, rollover, and 
   // 1. Profile A reserves 20 requests
   const res1 = await reserveOutboundBudget(mockRepo, {
     profileId: profileA,
+    userId: profileA,
     host: sharedHost,
     count: 20,
     now,
@@ -260,6 +261,7 @@ test('Budget Accounting: In-memory simulation of batch atomicity, rollover, and 
   await assert.rejects(
     reserveOutboundBudget(mockRepo, {
       profileId: profileB,
+      userId: profileB,
       host: 'api.gateway.test:443', // lowercase variant
       count: 15,
       now,
@@ -276,6 +278,7 @@ test('Budget Accounting: In-memory simulation of batch atomicity, rollover, and 
   // 4. Profile B can still reserve 10 (which brings host exactly to 30)
   const res2 = await reserveOutboundBudget(mockRepo, {
     profileId: profileB,
+    userId: profileB,
     host: sharedHost,
     count: 10,
     now,
@@ -287,6 +290,7 @@ test('Budget Accounting: In-memory simulation of batch atomicity, rollover, and 
   await assert.rejects(
     reserveOutboundBudget(mockRepo, {
       profileId: profileA,
+      userId: profileA,
       host: sharedHost,
       count: 1,
       now,
@@ -298,6 +302,7 @@ test('Budget Accounting: In-memory simulation of batch atomicity, rollover, and 
   const nextHour = new Date('2026-10-21T11:05:00.000Z');
   const res3 = await reserveOutboundBudget(mockRepo, {
     profileId: profileA,
+    userId: profileA,
     host: sharedHost,
     count: 5,
     now: nextHour,
@@ -313,6 +318,7 @@ test('Budget Accounting: In-memory simulation of batch atomicity, rollover, and 
   await assert.rejects(
     reserveOutboundBudget(failingRepo, {
       profileId: profileA,
+      userId: profileA,
       host: sharedHost,
       count: 1,
       now,
@@ -330,10 +336,26 @@ test('outbound quota refuses repositories without atomic batch reservations', as
     },
   };
   await assert.rejects(
-    reserveOutboundBudget(repository, { profileId: 'profile-1', host: 'example.test', count: 1 }),
+    reserveOutboundBudget(repository, { profileId: 'profile-1', userId: 'account-1', host: 'example.test', count: 1 }),
     { code: 'BUDGET_STORE_UNAVAILABLE', status: 503 },
   );
   assert.equal(partialWrites, 0);
+});
+
+test('outbound budget checks account windows in the same atomic reservation', async () => {
+  let checked;
+  const repository = {
+    async checkAndReserveBudgetBatch(checks, count) {
+      checked = checks.filter((check) => check.scopeType === 'user');
+      assert.equal(count, 20);
+      return { allowed: true };
+    },
+  };
+  await reserveOutboundBudget(repository, { userId: 'account-1', profileId: 'profile-1', host: 'example.test', count: 20 });
+  assert.deepEqual(checked.map(({ scopeKey, windowType, limit }) => ({ scopeKey, windowType, limit })), [
+    { scopeKey: 'account-1', windowType: 'hour', limit: 30 },
+    { scopeKey: 'account-1', windowType: 'day', limit: 100 },
+  ]);
 });
 
 test('outbound quota rejects invalid reservation counts before storage access', async () => {
@@ -341,47 +363,53 @@ test('outbound quota rejects invalid reservation counts before storage access', 
   const repository = { async checkAndReserveBudgetBatch() { called = true; return { allowed: true }; } };
   for (const count of [0, -1, 1.5, NaN, Infinity, 26, '1']) {
     await assert.rejects(
-      reserveOutboundBudget(repository, { profileId: 'profile-1', host: 'example.test', count }),
+      reserveOutboundBudget(repository, { profileId: 'profile-1', userId: 'account-1', host: 'example.test', count }),
       { code: 'INVALID_BUDGET_COUNT', status: 422 },
     );
   }
   assert.equal(called, false);
 });
 
-test('Budget Accounting: Database persistence and restart survivability', async (t) => {
+test('Account budget persists across a restart and applies across profiles and hosts', async (t) => {
   if (!requireTestDatabase(t)) return;
 
   const prisma = getPrismaClient();
   const repository = createRepositories(prisma);
-  const profileId = randomUUID();
-  const host = `restart-test-${randomUUID()}.example`;
+  const userId = randomUUID();
+  const profiles = Array.from({ length: 3 }, () => randomUUID());
+  const hosts = profiles.map((id) => `restart-test-${id}.example`);
   const testNow = new Date(1900000000000 + Math.floor(Math.random() * 10000000000));
+  const reserve = (repo, index, count) => reserveOutboundBudget(repo, {
+    profileId: profiles[index], userId, host: hosts[index], count, now: testNow,
+  });
 
   try {
     // 1. Reserve 15 requests with repository instance 1
-    const res1 = await reserveOutboundBudget(repository, { profileId, host, count: 15, now: testNow });
+    const res1 = await reserve(repository, 0, 15);
     assert.equal(res1.success, true);
 
     // 2. Simulate process restart: create brand-new repository instance pointing to same database
     const restartedRepository = createRepositories(prisma);
 
     // 3. Reserving another 15 succeeds (reaches 30 limit)
-    const res2 = await reserveOutboundBudget(restartedRepository, { profileId, host, count: 15, now: testNow });
+    const res2 = await reserve(restartedRepository, 1, 15);
     assert.equal(res2.success, true);
 
     // 4. Exceeding 30 is rejected by the new instance because state persisted in PostgreSQL
     await assert.rejects(
-      reserveOutboundBudget(restartedRepository, { profileId, host, count: 1, now: testNow }),
-      /Outbound request quota exhausted/,
+      reserve(restartedRepository, 2, 1),
+      /Outbound request quota exhausted for this account/,
     );
+    assert.equal(await prisma.requestBudget.count({ where: { scopeType: 'profile', scopeKey: profiles[2] } }), 0);
   } finally {
     const hourStart = getHourWindowStart(testNow);
     const dayStart = getDayWindowStart(testNow);
     await prisma.requestBudget.deleteMany({
       where: {
         OR: [
-          { scopeType: 'profile', scopeKey: profileId },
-          { scopeType: 'host', scopeKey: host },
+          { scopeType: 'profile', scopeKey: { in: profiles } },
+          { scopeType: 'host', scopeKey: { in: hosts } },
+          { scopeType: 'user', scopeKey: userId },
           { scopeType: 'global', scopeKey: 'global', windowStart: { in: [hourStart, dayStart] } },
         ],
       },

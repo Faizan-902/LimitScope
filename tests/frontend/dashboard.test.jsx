@@ -24,6 +24,8 @@ function fetchFor(routes = {}) {
     if (routes[key]) return routes[key](options, url);
     if (routes[path]) return routes[path](options, url);
     if (path === '/api/v1/health') return jsonResponse({ status: 'ok' });
+    if (path === '/api/v1/ready') return jsonResponse({ status: 'ready' });
+    if (path === '/api/v1/auth/me') return jsonResponse({ authenticated: false, user: null });
     if (path === '/api/v1/benchmarks') return jsonResponse({ items: [], limit: 5 });
     return jsonResponse({ error: { code: 'NOT_FOUND', message: 'Route not found' } }, 404);
   });
@@ -77,7 +79,7 @@ describe('LimitScope dashboard', () => {
     let resolveRequest;
     const request = new Promise((resolve) => { resolveRequest = resolve; });
     const fetchMock = fetchFor({
-      'GET /api/v1/auth/me': () => jsonResponse({ user: { id: 'u1', email: 'operator@example.test', emailVerified: true } }),
+      'GET /api/v1/auth/me': () => jsonResponse({ authenticated: true, user: { id: 'u1', email: 'operator@example.test', emailVerified: true }, csrfToken: 'csrf-test' }),
       'POST /api/v1/simulations': async () => {
         await request;
         return jsonResponse({ id: '1b5d4335-4252-48f4-9ad0-f4c5bf7206bd', createdAt: 'now', configuration: { model: 'fixed-window', parameters: { limit: 1, windowMs: 100 } }, trace });
@@ -124,7 +126,7 @@ describe('LimitScope dashboard', () => {
     const pending = new Promise((resolve) => { resolvePending = resolve; });
     let calls = 0;
     globalThis.fetch = fetchFor({
-      'GET /api/v1/auth/me': () => jsonResponse({ user: { id: 'u1', email: 'owner@example.test', emailVerified: true } }),
+      'GET /api/v1/auth/me': () => jsonResponse({ authenticated: true, user: { id: 'u1', email: 'owner@example.test', emailVerified: true }, csrfToken: 'csrf-test' }),
       'POST /api/v1/auth/signout': () => jsonResponse({ success: true }),
       'POST /api/v1/simulations': async () => {
         calls += 1;

@@ -665,12 +665,12 @@ describe('Tier 2: Boundary & Corner Cases Suite (F1-F9)', () => {
 
       // The queued item must be rejected because client halted
       const err2 = await p2;
-      assert.match(err2.message, /Retry-After exceeds one day; client halted/i);
+      assert.match(err2.message, /exceeds the retry delay limit/i);
 
       // Any subsequent request must be rejected immediately
       await assert.rejects(
         client.request('/after-halt'),
-        /Rate-limited client is halted after an excessive Retry-After/i
+        /exceeds the retry delay limit/i
       );
     });
 
@@ -1264,6 +1264,7 @@ describe('Tier 2: Boundary & Corner Cases Suite (F1-F9)', () => {
       // Reserve full hourly quota (30) in two chunks (20 and 10 <= 25)
       const res1 = await reserveOutboundBudget(mockRepo, {
         profileId: 'prof-quota-1',
+        userId: 'quota-user',
         host: 'api.quota.test',
         count: 20,
         now: t0,
@@ -1272,6 +1273,7 @@ describe('Tier 2: Boundary & Corner Cases Suite (F1-F9)', () => {
 
       const res2 = await reserveOutboundBudget(mockRepo, {
         profileId: 'prof-quota-1',
+        userId: 'quota-user',
         host: 'api.quota.test',
         count: 10,
         now: t0,
@@ -1282,6 +1284,7 @@ describe('Tier 2: Boundary & Corner Cases Suite (F1-F9)', () => {
       await assert.rejects(
         reserveOutboundBudget(mockRepo, {
           profileId: 'prof-quota-1',
+          userId: 'quota-user',
           host: 'api.quota.test',
           count: 1,
           now: t0,
@@ -1293,6 +1296,7 @@ describe('Tier 2: Boundary & Corner Cases Suite (F1-F9)', () => {
       const t1 = new Date('2026-06-01T13:00:00.000Z');
       const resNextHour = await reserveOutboundBudget(mockRepo, {
         profileId: 'prof-quota-1',
+        userId: 'quota-user',
         host: 'api.quota.test',
         count: 1,
         now: t1,
@@ -1340,7 +1344,7 @@ describe('Tier 2: Boundary & Corner Cases Suite (F1-F9)', () => {
 
       // Count <= 0
       await assert.rejects(
-        reserveOutboundBudget({}, { profileId: 'p1', host: 'api.test', count: 0 }),
+        reserveOutboundBudget({}, { profileId: 'p1', userId: 'uid', host: 'api.test', count: 0 }),
         (err) => err.code === 'INVALID_BUDGET_COUNT' && err.status === 422
       );
 
@@ -1348,7 +1352,7 @@ describe('Tier 2: Boundary & Corner Cases Suite (F1-F9)', () => {
       await assert.rejects(
         reserveOutboundBudget(
           {},
-          { profileId: 'p1', host: 'api.test', count: OUTBOUND_BUDGETS.maxObservationRun + 1 }
+          { profileId: 'p1', userId: 'uid', host: 'api.test', count: OUTBOUND_BUDGETS.maxObservationRun + 1 }
         ),
         (err) => err.code === 'INVALID_BUDGET_COUNT' && err.status === 422
       );

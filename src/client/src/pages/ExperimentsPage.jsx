@@ -1,4 +1,5 @@
 import { useCallback, useState } from 'react';
+import { DeleteAnalysisButton } from '../components/DeleteAnalysisButton.jsx';
 import { api } from '../api/client.js';
 import { MODELS, buildObservableTrace, formatNumber, formatPercent } from '../data/models.js';
 import { EmptyState, Notice, PageHeader, SectionHeading } from '../components/Notice.jsx';
@@ -44,8 +45,11 @@ function Recommendation({ result }) {
   );
 }
 
-export default function ExperimentsPage({ user, onShowAuth, latestTrace, latestTraceLabel, latestInference, latestInferenceTrace, latestSearchSpace, latestExperiment, onExperimentComplete }) {
-  const [useInference, setUseInference] = useState(Boolean(latestInference && latestInferenceTrace));
+export default function ExperimentsPage({ user, onShowAuth, latestTrace, latestTraceLabel, latestInference, latestInferenceTrace, latestSearchSpace, latestExperiment, onExperimentComplete, onDelete }) {
+  const inferenceCount = latestInference?.result?.ranking?.length ?? 0;
+  const inferenceAvailable = Boolean(latestInferenceTrace && inferenceCount > 0 && inferenceCount <= 20);
+  const [preferInference, setPreferInference] = useState(inferenceAvailable);
+  const useInference = preferInference && inferenceAvailable;
   const [trace, setTrace] = useState(useInference ? latestInferenceTrace : latestTrace ?? null);
   const [gridDraft, setGridDraft] = useState(null);
   const [gridError, setGridError] = useState('');
@@ -60,7 +64,7 @@ export default function ExperimentsPage({ user, onShowAuth, latestTrace, latestT
   }, []);
 
   function switchSource(inferenceMode) {
-    setUseInference(inferenceMode);
+    setPreferInference(inferenceMode);
     setTrace(inferenceMode ? latestInferenceTrace : latestTrace ?? null);
     setError('');
   }
@@ -70,7 +74,6 @@ export default function ExperimentsPage({ user, onShowAuth, latestTrace, latestT
     if (!user?.id) { onShowAuth?.(); return; }
     setError('');
     if (!trace) { setError('Choose a trace before selecting an experiment.'); return; }
-    if (useInference && !latestInference) { setError('Run inference first, or choose a candidate search space.'); return; }
     if (!useInference && (gridError || !gridDraft?.grid)) { setError(gridError || 'Create a valid candidate search space.'); return; }
     if (!useInference && gridDraft.candidateCount > 20) { setError('Experiment selection supports at most 20 search candidates. Reduce the grid.'); return; }
     if (!Number.isInteger(Number(requestCount)) || Number(requestCount) < 3 || Number(requestCount) > 10) { setError('Requests per schedule must be a whole number from 3 through 10.'); return; }
@@ -101,7 +104,7 @@ export default function ExperimentsPage({ user, onShowAuth, latestTrace, latestT
         <section className="panel form-panel">
           <SectionHeading title="Candidate source" detail="Use a saved inference result or provide a finite grid." />
           <div className="choice-list">
-            <label className={`choice-row ${useInference ? 'choice-row-active' : ''}`}><input type="radio" name="experiment-source" checked={useInference} disabled={!latestInference || !latestInferenceTrace || latestInference.result.ranking.length > 20} onChange={() => switchSource(true)} /><span><strong>Last inference result</strong><small>{latestInference ? latestInference.result.ranking.length > 20 ? 'This inference has more than the experiment API’s 20-candidate input limit.' : `${latestInference.result.ranking.length} candidates · uses the same trace as that inference` : 'Run inference first to enable this option.'}</small></span></label>
+            <label className={`choice-row ${useInference ? 'choice-row-active' : ''}`}><input type="radio" name="experiment-source" checked={useInference} disabled={!inferenceAvailable} onChange={() => switchSource(true)} /><span><strong>Last inference result</strong><small>{inferenceCount > 20 ? 'This inference has more than the experiment API’s 20-candidate input limit.' : inferenceAvailable ? `${inferenceCount} candidates · uses the same trace as that inference` : 'Run inference first to enable this option.'}</small></span></label>
             <label className={`choice-row ${!useInference ? 'choice-row-active' : ''}`}><input type="radio" name="experiment-source" checked={!useInference} onChange={() => switchSource(false)} /><span><strong>Candidate search space</strong><small>Evaluate a new finite grid against a selected trace.</small></span></label>
           </div>
           {useInference ? <TraceInput key="inference-trace" latestTrace={latestTrace} latestTraceLabel={latestTraceLabel} fixedTrace={latestInferenceTrace} onChangeTrace={setTrace} /> : <TraceInput key="grid-trace" latestTrace={latestTrace} latestTraceLabel={latestTraceLabel} onChangeTrace={setTrace} />}
@@ -122,6 +125,7 @@ export default function ExperimentsPage({ user, onShowAuth, latestTrace, latestT
         </section>
       </form>
       {latestExperiment ? <Recommendation result={latestExperiment.result} /> : <section className="panel result-placeholder"><SectionHeading title="Recommendation" detail="The highest-separation schedule will appear here." /><EmptyState title="No experiment selected">Choose candidates and a trace to compare the proposed schedules.</EmptyState></section>}
+      {latestExperiment?.id && onDelete && <DeleteAnalysisButton key={latestExperiment.id} resource="experiments" recordId={latestExperiment.id} label="experiment" onDeleted={onDelete} />}
     </div>
   );
 }

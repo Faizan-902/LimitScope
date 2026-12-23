@@ -55,6 +55,9 @@ jobs:
           DIRECT_URL='postgresql://limitscope:limitscope-test@127.0.0.1:5432/limitscope_ci_fresh' \
             npx prisma migrate status | tee /tmp/limitscope-migrate-status.txt
           grep -q 'Database schema is up to date!' /tmp/limitscope-migrate-status.txt
+          npx prisma migrate diff \
+            --from-url 'postgresql://limitscope:limitscope-test@127.0.0.1:5432/limitscope_ci_fresh' \
+            --to-schema-datamodel prisma/schema.prisma --exit-code
       - name: Verify PostgreSQL backup and restore with data
         run: |
           psql -h 127.0.0.1 -U limitscope -d limitscope_ci_fresh -v ON_ERROR_STOP=1 \
@@ -77,7 +80,16 @@ jobs:
             -c "SELECT count(*) FROM users WHERE email = 'recovery-marker@example.test'")" = '1'
       - run: npm audit --audit-level=high
       - run: npm audit signatures
-      - run: npm test
+      - name: Run backend and PostgreSQL tests with no skips
+        shell: bash
+        env:
+          NODE_OPTIONS: --test-reporter=tap
+        run: |
+          npm test | tee /tmp/limitscope-backend.tap
+          grep -qx '# skipped 0' /tmp/limitscope-backend.tap
+          npm run test:integration | tee /tmp/limitscope-integration.tap
+          grep -qx '# skipped 0' /tmp/limitscope-integration.tap
+      - run: npm run test:e2e
       - run: npm run test:frontend
       - run: npm run lint
       - run: npm run build

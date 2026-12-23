@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef } from 'react';
 import { api } from '../api/client.js';
+import { MODELS } from '../data/models.js';
 
 function hasMatchingInference(latestInference, inferenceTraceSource, profileId) {
   return Boolean(latestInference?.id && latestInference?.result && inferenceTraceSource?.importId && inferenceTraceSource.profileId === profileId);
@@ -40,7 +41,9 @@ export default function PolicyAdvisorPage({ profiles = [], activeProfileId, late
     setSimResult(null);
     api.getPolicy(selectedId)
       .then((data) => { if (!cancelled && version === selectionVersion.current) { policyVersion.current += 1; setPolicyData(data); } })
-      .catch(() => { if (!cancelled && version === selectionVersion.current) setPolicyData(null); })
+      .catch((cause) => {
+        if (!cancelled && version === selectionVersion.current && cause.status !== 404) setError(cause.message);
+      })
       .finally(() => { if (!cancelled && version === selectionVersion.current) setLoading(false); });
     return () => { cancelled = true; };
   }, [selectedId]);
@@ -130,10 +133,12 @@ export default function PolicyAdvisorPage({ profiles = [], activeProfileId, late
     a.href = url;
     a.download = filename;
     a.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
   const rec = policyData?.recommendations;
+  const tiedModels = policyData?.exportJson?.tiedModels ?? [];
+  const regression = simResult?.improvement.isRegression === true;
 
   return (
     <div className="workspace-view">
@@ -151,7 +156,7 @@ export default function PolicyAdvisorPage({ profiles = [], activeProfileId, late
       {profiles.length === 0 ? (
         <div className="panel empty-state">
           <span className="empty-mark" aria-hidden="true">⚡</span>
-          <h3>No API Profiles Registered Yet</h3>
+          <h2>No API Profiles Registered Yet</h2>
           <p>Register an API profile and import or inspect rate-limit observations to synthesize an algorithm-aware client policy.</p>
           {onNavigate && (
             <div style={{ marginTop: '16px' }}>
@@ -199,9 +204,9 @@ export default function PolicyAdvisorPage({ profiles = [], activeProfileId, late
         </label>
       )}
 
-      {!policyData && !loading && (
+      {!policyData && !loading && !error && (
         <div className="panel empty-state">
-          <h3>No Client Policy Generated Yet</h3>
+          <h2>No Client Policy Generated Yet</h2>
           <p>Click "Synthesize Policy Advisor" above to generate algorithm-aware pacing recommendations for this API.</p>
         </div>
       )}
@@ -215,6 +220,7 @@ export default function PolicyAdvisorPage({ profiles = [], activeProfileId, late
                 <h2>Recommended Client Parameters</h2>
                 <span className="badge badge-model">{policyData.leadingModel}</span>
                 {policyData.isAmbiguous && <span className="badge badge-ambiguous">Ambiguous Evidence</span>}
+                {tiedModels.length > 1 && <p>Tied models · {tiedModels.map((model) => MODELS[model]?.label ?? model).join(', ')}</p>}
               </div>
               <div className="export-actions">
                 <button
@@ -301,7 +307,7 @@ export default function PolicyAdvisorPage({ profiles = [], activeProfileId, late
 
           {/* Policy Simulation Widget */}
           <div className="panel simulation-widget-panel">
-            <h3>Simulate Recommended Policy</h3>
+            <h2>Simulate Recommended Policy</h2>
             <p>Runs a virtual test comparing unpaced burst client behavior against this recommended policy.</p>
 
             <button
@@ -315,25 +321,26 @@ export default function PolicyAdvisorPage({ profiles = [], activeProfileId, late
 
             {simResult && (
               <div className="sim-comparison-results">
-                <h4>Simulation Comparison</h4>
+                <h3>Simulation Comparison</h3>
                 <div className="comparison-columns">
                   <div className="comparison-col naive-col">
-                    <h5>Naive Unpaced Run</h5>
+                    <h4>Naive Unpaced Run</h4>
                     <p>Accepted: <strong>{simResult.naive.accepted}</strong></p>
                     <p>Rejected (429): <strong className="text-danger">{simResult.naive.rejected}</strong></p>
                     <p>Rejection Rate: <strong>{(simResult.naive.rejectionRate * 100).toFixed(1)}%</strong></p>
                   </div>
                   <div className="comparison-col paced-col">
-                    <h5>Paced Policy Run</h5>
+                    <h4>Paced Policy Run</h4>
                     <p>Accepted: <strong>{simResult.paced.accepted}</strong></p>
-                    <p>Rejected (429): <strong className="text-success">{simResult.paced.rejected}</strong></p>
+                    <p>Rejected (429): <strong className={regression ? 'text-danger' : 'text-success'}>{simResult.paced.rejected}</strong></p>
                     <p>Rejection Rate: <strong>{(simResult.paced.rejectionRate * 100).toFixed(1)}%</strong></p>
                   </div>
                 </div>
 
-                <div className="improvement-summary">
-                  <p><strong>Rejections Avoided:</strong> {simResult.improvement.rejectionsAvoided}</p>
-                  <p><strong>Rejection Reduction:</strong> {(simResult.improvement.rejectionRateReduction * 100).toFixed(1)}%</p>
+                <div className={`improvement-summary${regression ? ' improvement-regression' : ''}`}>
+                  {regression && <p><strong>Regression. Pacing increased rejections.</strong></p>}
+                  <p><strong>{regression ? 'Additional rejections' : 'Rejections Avoided'}:</strong> {Math.abs(simResult.improvement.rejectionsAvoided)}</p>
+                  <p><strong>{regression ? 'Rejection rate increase' : 'Rejection Reduction'}:</strong> {(Math.abs(simResult.improvement.rejectionRateReduction) * 100).toFixed(1)}%</p>
                 </div>
                 <small className="disclaimer">{simResult.note}</small>
               </div>

@@ -7,6 +7,7 @@ export class TokenBucketLimiter extends BaseLimiter {
     const { capacity, refillRatePerSecond } = parameters;
     assertPositiveFinite(capacity, 'capacity');
     assertPositiveFinite(refillRatePerSecond, 'refillRatePerSecond');
+    if (capacity < 1) throw new RangeError('capacity must be at least one token');
     if (capacity > Number.MAX_SAFE_INTEGER) throw new RangeError('capacity cannot exceed the largest safely representable token count');
     super('token-bucket', { capacity, refillRatePerSecond });
 
@@ -15,22 +16,25 @@ export class TokenBucketLimiter extends BaseLimiter {
   }
 
   _evaluate(timestampMs) {
-    if (this.lastRefillTimestampMs !== null) {
-      const elapsedMs = timestampMs - this.lastRefillTimestampMs;
-      const refill = (elapsedMs * this.parameters.refillRatePerSecond) / 1000;
-      this.tokens = Math.min(this.parameters.capacity, this.tokens + refill);
+    const { capacity, refillRatePerSecond } = this.parameters;
+    const elapsedMs = this.lastRefillTimestampMs === null ? 0 : timestampMs - this.lastRefillTimestampMs;
+    // Rejected requests do not change the refill baseline.
+    const balance = Math.min(capacity, this.tokens + elapsedMs * refillRatePerSecond / 1000);
+    // Account for subtraction of rounded timestamps at a refill boundary.
+    const timestampRounding = elapsedMs > 0
+      ? Math.min(1e-9, Number.EPSILON * timestampMs * refillRatePerSecond / 1000)
+      : 0;
+    const accepted = balance >= 1 || 1 - balance <= 4 * Number.EPSILON + timestampRounding;
+    const remaining = accepted ? Math.max(0, balance - 1) : balance;
+    if (accepted) {
+      this.tokens = remaining;
+      this.lastRefillTimestampMs = timestampMs;
     }
-    this.lastRefillTimestampMs = timestampMs;
-
-    // Tolerance covers arithmetic rounding at a one-token refill boundary only.
-    const roundingTolerance = Number.EPSILON * Math.max(1, this.tokens) * 4;
-    const accepted = this.tokens + roundingTolerance >= 1;
-    if (accepted) this.tokens = Math.max(0, this.tokens - 1);
 
     return {
       accepted,
       reason: accepted ? 'accepted' : 'insufficient-tokens',
-      tokens: this.tokens,
+      tokens: remaining,
       capacity: this.parameters.capacity,
     };
   }

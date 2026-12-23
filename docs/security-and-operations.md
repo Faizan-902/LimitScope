@@ -21,8 +21,8 @@ All `/api/v1` requests are bounded by the existing strict JSON shape and 256 KiB
 
 | Guard | Default |
 | --- | ---: |
-| API requests per socket peer | 120 per minute |
-| Simulation, inference, experiment, and benchmark POSTs per socket peer | 8 per minute |
+| General API requests per client IP | 120 per minute |
+| Expensive POSTs per client IP | 8 per minute |
 | Simultaneous expensive API operations per process | 2 |
 | Tracked peer buckets per rate limiter | 512 |
 | Generated simulation | 2,000 requests, one virtual day |
@@ -34,7 +34,11 @@ All `/api/v1` requests are bounded by the existing strict JSON shape and 256 KiB
 | API profiles | 100 globally; 20 per account |
 | Observation imports | 500 globally; 100 per account; 50 per profile |
 
-Rate-limit keys come from the socket peer address locally. In hosted mode Express trusts exactly one proxy hop and Vercel overwrites `X-Forwarded-For` with the client address; client-supplied forwarding headers are never trusted. Hosted general and expensive request-rate counters use transactional PostgreSQL windows across instances and fail closed with `503 RATE_LIMIT_UNAVAILABLE` when the store fails. The simultaneous expensive-operation gate remains per-instance, so its limit of two is not a fleet-wide bound; verify deployment-level concurrency controls before relying on it as a global cap. Local mode uses in-memory counters. Hosted authentication limits use the separate durable shared scope described below. At the stored-row cap, writes fail with `503 STORAGE_CAPACITY_REACHED`; user records are never automatically deleted. Users can delete their analysis records, profiles, and individual observation imports through owner-checked APIs. An operator-run command can prune expired ephemeral rows as described below. Export and back up records before other maintenance.
+The expensive guard covers simulation, inference, experiment and benchmark creation, import preview and creation, policy generation, and policy simulation. API route matching and the guard both accept equivalent paths with a trailing slash or different letter case.
+
+Local mode and direct standalone requests use the socket peer address. A standalone hosted server trusts forwarding headers only from its immediate proxy, configured with `TRUSTED_PROXY_CIDRS`. The default allows loopback peers. Configure the proxy to replace incoming `X-Forwarded-For` with the observed client address. Hosted Vercel uses the managed edge header. Client identity uses canonical IP addresses and falls back to the socket when the forwarded value is invalid.
+
+Hosted general and expensive request-rate counters use transactional PostgreSQL windows across instances and fail closed with `503 RATE_LIMIT_UNAVAILABLE` when the store fails. The simultaneous expensive-operation gate allows two per instance. Local mode uses in-memory counters. Hosted authentication uses a separate durable scope. At the stored-row cap, writes fail with `503 STORAGE_CAPACITY_REACHED`. Users can delete their analysis records, profiles, and individual observation imports through owner-checked APIs. The retention schedule prunes expired ephemeral rows. Export and back up records before other maintenance.
 
 The benchmark endpoint always uses the fixed seeded benchmark suite. No API accepts a target URL, hostname, uploaded code, script, proxy configuration, or custom benchmark executable. Simulation and inference modules make no network requests. PostgreSQL, Google OAuth endpoints (when configured), and the configured email transport are the application's network dependencies; package installation, audits, and CI require their ordinary registry and runner network access.
 
@@ -65,22 +69,27 @@ a configured log sink.
   - Forgot password: 5 per hour; reset password: 10 per hour.
   - Google callback: 30 per 15 minutes.
 
-  Hosted mode reserves these limits in the durable `request_budgets` table through `checkAndReserveBudgetBatch`, so one window applies across instances. If the store fails, authentication throttling fails closed with `503 AUTH_RATE_LIMIT_UNAVAILABLE` rather than falling back to per-instance counters. Local mode uses an in-memory store. Expired authentication rows are pruned best-effort (older than two hours); an index on `(scope_type, window_start)` is implemented in `request_budgets` for efficient bounded retention pruning and rate-limit lookups.
+  Sign-up, sign-in, verification resend, and reset requests also consume a budget keyed by the normalized email digest.
+
+  Verification resend and password reset requests return a generic response before account-dependent work starts. Vercel keeps that work alive with `waitUntil`. The standalone server drains pending mail within the normal shutdown deadline before closing its database connection.
+
+  Hosted mode reserves these limits in the durable `request_budgets` table. Each single-window reservation uses a conditional PostgreSQL upsert so concurrent instances share the same cap. Multi-scope reservations update rows in a consistent order inside one transaction and roll back if any scope is exhausted. If the store fails, authentication throttling returns `503 AUTH_RATE_LIMIT_UNAVAILABLE`. Local mode uses an in-memory store. The scheduled retention job cleans up old budget windows outside the request path.
 
 ## Hosted (Vercel) deployment
 
-Set `LIMITSCOPE_ACCESS_MODE=hosted` and an exact HTTPS `APP_ORIGIN` with no
-path or trailing slash. In a Vercel Preview deployment only, an unset
+Set `LIMITSCOPE_ACCESS_MODE=hosted` and an exact HTTPS `APP_ORIGIN` on a non-loopback
+host with no path or trailing slash. Local mode accepts only exact loopback HTTP
+or HTTPS origins. In a Vercel Preview deployment only, an unset
 `APP_ORIGIN` resolves to the platform supplied `VERCEL_URL` after validating its
 `.vercel.app` hostname. Production and other hosted deployments still require an
 explicit `APP_ORIGIN`. Add exact `ALLOWED_ORIGINS` when additional browser origins
 are needed. For every environment you deploy, set:
 
-- `DATABASE_URL` — pooled runtime connection, `sslmode=verify-full` for Neon.
-- `DIRECT_URL` — direct connection used by Prisma migrate/status.
+- `DATABASE_URL` — pooled runtime connection with `sslmode=verify-full`, `pgbouncer=true` and `connection_limit=1` for Neon. Update existing Preview settings before deploying this version.
+- `DIRECT_URL` — direct connection used by Prisma migrate/status. Use `sslmode=require&sslaccept=strict` because the Prisma 6 CLI reads this URL directly.
 - `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE`, `SMTP_USER`, `SMTP_PASSWORD`,
   `EMAIL_FROM` — complete SMTP configuration. Startup fails if any is missing or
-  malformed. Port 587 requires `SMTP_SECURE=false` and STARTTLS; the transport
+  malformed. `EMAIL_FROM` must be on one line. Port 587 requires `SMTP_SECURE=false` and STARTTLS; the transport
   has connection, greeting, and socket timeouts.
 - Google OAuth credentials and the exact redirect URI when Google sign-in is
   enabled.
@@ -110,11 +119,13 @@ configured or verified.
 ## Outbound request guardrails & anti-DDoS
 
 LimitScope provides authorized endpoint inspection with strict security guardrails:
+- **Account verification**: Both active routes require a verified email, profile ownership, and an explicit authorization acknowledgement. The audit event records the actor and outcome without copying target URLs, request headers, or response content into the log.
 - **SSRF Prevention**: Strict HTTPS only. Resolves target hostname prior to TCP connection. Unconditionally blocks private IPv4 (RFC 1918), private IPv6 (RFC 4193), loopback (`127.0.0.0/8`, `::1`), link-local (`169.254.0.0/16`, `fe80::/10`), and cloud metadata (`169.254.169.254`, `metadata.google.internal`) IP addresses.
 - **DNS Rebinding Defense**: Connects to the resolved IP directly while preserving the SNI hostname, eliminating time-of-check to time-of-use DNS rebinding vulnerabilities.
 - **Outbound timeout**: Each inspection request's timeout includes DNS resolution and HTTPS transport. A DNS result arriving after the deadline cannot start a connection.
 - **Persistent Outbound Request Budgets**:
   - Profile Limit: Maximum 30 requests / hour and 100 / day.
+  - Account Limit: Maximum 30 requests / hour and 100 / day across profiles and hosts.
   - Host Limit: Maximum 30 requests / hour and 100 / day.
   - Global Limit: Maximum 60 requests / hour and 200 / day.
 - **Concurrency Guard**: Maximum 1 controlled observation run active globally.
@@ -139,6 +150,7 @@ GRANT SELECT, INSERT, DELETE ON verification_tokens, password_reset_tokens,
 GRANT INSERT ON audit_events TO limitscope_runtime;
 GRANT SELECT ON _prisma_migrations TO limitscope_runtime;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO limitscope_runtime;
+ALTER ROLE limitscope_runtime SET statement_timeout = '5s';
 ```
 
 The runtime role needs advisory-lock access but no DDL, `TRUNCATE`, or broad
@@ -150,6 +162,8 @@ repository paths with these grants. Use a separate
 owner/migration role through `DIRECT_URL` when preparing schema. Local
 development may use the same URL for `DATABASE_URL` and `DIRECT_URL`.
 
+Storage writes use a separate PostgreSQL transaction lock for each table. Prisma and direct PostgreSQL writers use the same key for a given table. Drain older writers before rolling out this version against a shared database because older releases use one different lock for all storage tables.
+
 ```sh
 npm ci
 npm run build
@@ -159,14 +173,22 @@ NODE_ENV=production LIMITSCOPE_ACCESS_MODE=local-only npm start
 ```
 
 Set these values in the local `.env` for repeat use. `DATABASE_URL` is required
-by the app; `DIRECT_URL` is required by Prisma migrate/status. If the runtime URL
-points to a remote PostgreSQL host while `NODE_ENV=production`, it must specify
-`sslmode=verify-full`; local database URLs may use a local connection. Neon
-examples use `sslmode=verify-full`. TLS certificate verification was validated as
-configuration logic, not against a remote provider. `ALLOWED_ORIGINS` may contain
+by the app. `DIRECT_URL` is required by Prisma migrate/status. Hosted mode and
+remote production runtime connections require `sslmode=verify-full`. The app
+translates it to `sslmode=require&sslaccept=strict` for Prisma 6. When using a
+private CA, Prisma 6.4 uses `sslcert` for its file path and direct `pg` uses
+`sslrootcert`. See the [Prisma 6 PostgreSQL connector reference](https://docs.prisma.io/docs/orm/v6/overview/databases/postgresql).
+
+Prisma uses up to five direct connections and one hosted or PgBouncer connection
+per instance, with two seconds to connect or wait for a pool slot and six seconds
+for a query. Direct connections request a five-second statement timeout. Set it
+on the runtime role for Neon transaction pooling, where a session-level `SET`
+does not follow the client between transactions. See [Neon connection pooling](https://neon.com/docs/connect/connection-pooling).
+
+`ALLOWED_ORIGINS` may contain
 only exact loopback origins. `PORT` defaults to 3000, and `HOST` must remain
 loopback. Startup checks that PostgreSQL responds and that every required Prisma
-migration (`001_create_run_records` through `006_lease_ownership`) has
+migration (`001_create_run_records` through `007_schema_alignment`) has
 `finished_at` set and `rolled_back_at` null before
 it listens.
 
@@ -195,6 +217,8 @@ database and switch `DATABASE_URL`/`DIRECT_URL` after verification. Test the
 rollback plan on a disposable database, not production.
 
 Back up with PostgreSQL's custom archive format and restore into a new database.
+Use PostgreSQL 16 client tools for a PostgreSQL 16 restore target. Newer clients
+can emit settings the target does not recognize, including `transaction_timeout`.
 Use libpq environment/service settings and a protected password file so the
 credential is not in command arguments. Run as an operator role with backup and
 database-creation privileges, not the application runtime role:
@@ -240,11 +264,34 @@ npm run retention:prune -- --apply
 The first command reports eligible counts without deleting anything. The
 second deletes in batches of at most 500 rows per table, up to 20 batches per
 run. It targets verification and reset tokens seven days after expiry,
-sessions 30 days after expiry or revocation, and non-lease budget windows two
-days after their start. Active distributed lease rows are excluded even though
-their window starts at the Unix epoch. Review the preview and backup before
-running `--apply`; re-run the preview if the reported `remaining` counts are
-nonzero. No production schedule is configured for this command.
+sessions 30 days after expiry or revocation, non-lease budget windows two days
+after their start, and audit events older than 90 days. Audit cleanup also trims
+toward the newest 100,000 entries. Batch limits can leave a backlog for later
+runs. Distributed leases retain their rows because their window starts at the
+Unix epoch. Review the preview and backup before running `--apply`. Check
+`remaining` in the result for any backlog.
+
+Vercel invokes `/api/internal/retention` daily at 03:00 UTC on the Production
+deployment. The job awaits cleanup and limits each table to four batches of
+500 rows. Configure a random `CRON_SECRET` of at least 32 characters and a
+separate `RETENTION_DATABASE_URL` with `sslmode=verify-full`. Vercel includes the
+secret as a Bearer token. Preview supports a manual authenticated request after
+configuring its own isolated credentials. Standalone deployments can schedule
+`npm run retention:prune -- --apply` using their system scheduler. See [Vercel Cron documentation](https://vercel.com/docs/cron-jobs).
+
+Grant the retention role only the permissions needed for cleanup. Use a separate
+login from the application runtime and migration roles.
+
+```sql
+GRANT USAGE ON SCHEMA public TO limitscope_retention;
+GRANT SELECT ON _prisma_migrations TO limitscope_retention;
+GRANT SELECT, DELETE ON sessions, verification_tokens, password_reset_tokens,
+  request_budgets, audit_events TO limitscope_retention;
+ALTER ROLE limitscope_retention SET statement_timeout = '5s';
+```
+
+Monitor scheduled failures and nonzero `remaining` counts. Use the operator
+command against the same database with the retention credential to clear a backlog.
 Per-table row caps stop indefinite growth through the application, but row-count
 caps do not guarantee a precise disk quota because PostgreSQL indexes, row sizes,
 and table bloat vary. Monitor free disk space and database size.
@@ -292,21 +339,21 @@ UNION ALL SELECT 'client_policies', count(*) FROM client_policies WHERE user_id 
 
 ## Dependencies and CI
 
-`.npmrc` disables dependency lifecycle scripts during install. `npm ci` uses the
-committed lockfile. CI runs on Node.js 22.13.0, the latest Node.js 22 line, and
-Node.js 24, with PostgreSQL 16. It sets both `DATABASE_URL` and `DIRECT_URL`,
-runs `prisma validate`, `migrate deploy`, and `migrate status`, then creates a
-fresh database and repeats deploy/status to prove the migration set applies from
-empty. It runs the backend/integration tests with an explicit
-`LIMITSCOPE_TEST_DATABASE_URL`, frontend tests, lint, build, audit, and benchmark
-smoke command. The workflow definition is not evidence of a hosted run. Check
-Actions results before release.
+`.npmrc` disables dependency lifecycle scripts during install. Run
+`npx prisma generate` explicitly after `npm ci`. CI uses PostgreSQL 16 on each
+configured Node version. It sets `DATABASE_URL` and `DIRECT_URL`, validates and
+applies migrations to a fresh database, checks for schema drift, and verifies
+backup and restore using the PostgreSQL 16 service image. Backend and integration
+tests use an explicit `LIMITSCOPE_TEST_DATABASE_URL`. CI fails if either suite
+skips tests. It also runs E2E, frontend, lint, build, audits, and the benchmark.
 
 Run locally:
 
 ```sh
 npm audit --audit-level=high
 npm test
+npm run test:integration
+npm run test:e2e
 npm run test:frontend
 npm run lint
 npm run build

@@ -109,9 +109,23 @@ test('rejects invalid inputs and enforces candidate, schedule, request, and work
   assert.throws(() => selectExperiment({ trace, searchSpace: { 'fixed-window': { limit: [0], windowMs: [100] } } }), /positive safe integer/i);
   assert.throws(() => selectExperiment({ trace, searchSpace: { 'fixed-window': { limit: [1], windowMs: [100] } }, options: { maxCandidates: 0 } }), /positive safe integer/i);
   assert.throws(() => selectExperiment({ trace, searchSpace: { 'fixed-window': { limit: [1], windowMs: [100] } }, options: { requestsPerSchedule: 21 } }), /cannot exceed/i);
-  assert.throws(() => selectExperiment({ trace, searchSpace: { 'fixed-window': { limit: [1], windowMs: [100] } }, options: { maxSchedules: 1 } }), /schedules/i);
+  assert.throws(() => selectExperiment({ trace, searchSpace: { 'fixed-window': { limit: [1], windowMs: [100] } }, options: { maxSchedules: 0 } }), /schedules/i);
   assert.throws(() => selectExperiment({ trace, searchSpace: { 'fixed-window': { limit: [1], windowMs: [100] } }, options: { maxCandidateRequestEvaluations: 1 } }), /evaluations/i);
   assert.equal(EXPERIMENT_LIMITS.maxCandidates, 50);
+});
+
+test('schedule generation stays within both its count cap and the trace horizon', () => {
+  const searchSpace = { 'fixed-window': { limit: [1], windowMs: Array.from({ length: 20 }, (_, index) => index + 10) } };
+  const capped = selectExperiment({ trace: traceFor(), searchSpace });
+  assert.equal(capped.experiments.length, 20);
+  const single = selectExperiment({ trace: traceFor(), searchSpace, options: { maxSchedules: 1 } });
+  assert.deepEqual(single.experiments.map(({ type }) => type), ['burst']);
+  const durationMs = 86_400_000;
+  const trace = generateTrace({ model: 'fixed-window', parameters: { limit: 1, windowMs: 10 },
+    requestCount: 2, durationMs, workload: { type: 'sequential', interArrivalMs: durationMs } });
+  assert.equal(trace.observations.at(-1).timestampMs, durationMs);
+  const atHorizon = selectExperiment({ trace, searchSpace });
+  assert.deepEqual(atHorizon.experiments.map(({ type }) => type), ['burst']);
 });
 
 test('selects only inference candidates within the configured mismatch distance', () => {

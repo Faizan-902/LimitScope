@@ -10,6 +10,7 @@ export const RECOMMENDATION_TAGS = Object.freeze({
   HYPOTHESIS_DEPENDENT: 'Hypothesis-dependent',
 });
 const MAX_POLICY_DELAY_MS = Math.floor(Number.MAX_SAFE_INTEGER / 2);
+const MAX_RETRY_DELAY_MS = 86_400_000;
 const MAX_RECOMMENDED_QUEUE_SIZE = 1000;
 const MAX_RECOMMENDED_CONCURRENCY = 5;
 
@@ -17,7 +18,9 @@ export function generateClientPolicy({
   profile = {},
   inferenceResult = null,
   latestSnapshot = null,
+  generatedAt = null,
 } = {}) {
+  profile = profile ?? {};
   const candidates = Array.isArray(inferenceResult?.bestCandidates) ? inferenceResult.bestCandidates : [];
   const leadingCandidate = candidates[0] ?? null;
   const isAmbiguous = candidates.length > 1 || Boolean(inferenceResult?.ambiguity?.modelAmbiguity);
@@ -81,7 +84,8 @@ export function generateClientPolicy({
     const margin = model === 'sliding-counter' ? 0.8 : 0.85;
     if (!Number.isFinite(parameters?.windowMs) || parameters?.windowMs <= 0
       || !Number.isSafeInteger(parameters?.limit) || parameters?.limit <= 0) return null;
-    return parameters?.windowMs / Math.max(1, Math.floor(parameters?.limit * margin));
+    if (model === 'sliding-counter' && parameters.limit === 1) return 2 * parameters.windowMs;
+    return parameters.windowMs / Math.max(1, Math.floor(parameters.limit * margin));
   }).filter((interval) => interval !== null);
   const safeWindowMs = (Number.isFinite(windowMs) && windowMs > 0) ? windowMs : 60000;
   const fallbackInterval = safeWindowMs / safeEffectiveLimit;
@@ -92,12 +96,14 @@ export function generateClientPolicy({
   if (!Number.isSafeInteger(suggestedIntervalMs) || suggestedIntervalMs > MAX_POLICY_DELAY_MS) {
     throw new RangeError('Inferred pacing interval exceeds safe timer arithmetic');
   }
-  const cooldownMs = reportedRetryAfterSeconds
+  const candidateWindows = candidates.map(({ parameters }) => parameters?.windowMs)
+    .filter((value) => Number.isFinite(value) && value > 0);
+  const cooldownMs = Math.ceil(reportedRetryAfterSeconds !== null
     ? reportedRetryAfterSeconds * 1000
-    : reportedResetSeconds
+    : reportedResetSeconds !== null
       ? Math.max(1000, reportedResetSeconds * 1000)
-      : Math.max(2000, safeWindowMs);
-  if (!Number.isFinite(cooldownMs) || cooldownMs > MAX_POLICY_DELAY_MS) {
+      : Math.max(2000, safeWindowMs, ...candidateWindows));
+  if (!Number.isSafeInteger(cooldownMs) || cooldownMs > MAX_POLICY_DELAY_MS) {
     throw new RangeError('Inferred cooldown exceeds safe timer arithmetic');
   }
 
@@ -123,7 +129,7 @@ export function generateClientPolicy({
       unit: isAmbiguous ? 'requests before replenishment or reset (candidate-dependent)'
         : modelName === 'token-bucket' || modelName === 'leaky-bucket'
         ? 'requests of burst capacity'
-        : `requests per ${Math.round(safeWindowMs / 1000)}s window`,
+        : `requests per ${safeWindowMs < 1000 ? `${safeWindowMs}ms` : `${safeWindowMs / 1000}s`} window`,
       tag: !leadingCandidate ? RECOMMENDATION_TAGS.CONSERVATIVE_DEFAULT
         : isAmbiguous ? RECOMMENDATION_TAGS.HYPOTHESIS_DEPENDENT : RECOMMENDATION_TAGS.EVIDENCE_SUPPORTED,
       explanation: isAmbiguous
@@ -139,7 +145,7 @@ export function generateClientPolicy({
     cooldownMs: {
       value: cooldownMs,
       unit: 'milliseconds pause after HTTP 429',
-      tag: reportedRetryAfterSeconds || reportedResetSeconds ? RECOMMENDATION_TAGS.EVIDENCE_SUPPORTED : RECOMMENDATION_TAGS.CONSERVATIVE_DEFAULT,
+      tag: reportedRetryAfterSeconds !== null || reportedResetSeconds !== null ? RECOMMENDATION_TAGS.EVIDENCE_SUPPORTED : RECOMMENDATION_TAGS.CONSERVATIVE_DEFAULT,
       explanation: 'Pause at least this long after HTTP 429, adding jitter before retries.',
     },
     maxInFlightRequests: {
@@ -157,8 +163,8 @@ export function generateClientPolicy({
     retryPolicy: {
       algorithm: 'Exponential backoff with jitter',
       maxRetries: 3,
-      baseDelayMs: Math.min(1000, cooldownMs),
-      maxDelayMs: Math.min(Number.MAX_SAFE_INTEGER, Math.max(30000, cooldownMs * 2)),
+      baseDelayMs: Math.max(1, Math.min(1000, cooldownMs)),
+      maxDelayMs: Math.min(MAX_RETRY_DELAY_MS, Math.max(30_000, cooldownMs * 2)),
       tag: RECOMMENDATION_TAGS.CONSERVATIVE_DEFAULT,
       explanation: 'Decorrelates retries among distributed clients when services throttle.',
     },
@@ -171,10 +177,11 @@ export function generateClientPolicy({
 
   const exportJson = {
     version: '1.0',
-    generatedAt: new Date().toISOString(),
+    generatedAt,
     apiName: profile.name ?? 'Unknown API',
     leadingModel: modelName,
     tiedModels: isAmbiguous ? [...new Set(candidates.map((c) => c.model))].sort() : [modelName],
+    tiedCandidates: isAmbiguous ? candidates.map(({ model, parameters }) => ({ model, parameters })) : [],
     isAmbiguous,
     parameters: leadingCandidate?.parameters ?? null,
     recommendations,
@@ -182,7 +189,7 @@ export function generateClientPolicy({
   };
 
   const markdownReport = generateMarkdownReport({ profile, exportJson, leadingCandidate, isAmbiguous });
-  const clientCodeSnippet = generateClientCodeSnippet(recommendations, modelName);
+  const clientCodeSnippet = generateClientCodeSnippet(recommendations);
 
   return {
     recommendations,
@@ -202,18 +209,39 @@ export function generateClientPolicy({
 // Recreate derived fields from the persisted recommendation and export data.
 // This keeps existing rows readable without a schema migration.
 export function restoreClientPolicy(saved) {
+  if (!saved || typeof saved !== 'object' || Array.isArray(saved)) throw new TypeError('Saved policy must be an object');
   const exportJson = saved.exportJson ?? {};
-  const recommendations = saved.recommendations ?? exportJson.recommendations;
-  if (!recommendations) throw new TypeError('Saved policy is missing recommendations');
+  if (typeof exportJson !== 'object' || Array.isArray(exportJson)) throw new TypeError('Saved policy export must be an object');
+  const stored = saved.recommendations ?? exportJson.recommendations;
+  if (!stored || typeof stored !== 'object' || Array.isArray(stored)) throw new TypeError('Saved policy is missing recommendations');
+  const cooldown = stored?.cooldownMs?.value;
+  const normalizedCooldown = Number.isFinite(cooldown) && cooldown >= 0 ? Math.ceil(cooldown) : cooldown;
+  policyInteger(normalizedCooldown, 'cooldownMs', MAX_POLICY_DELAY_MS, 0);
+  const retry = stored.retryPolicy;
+  if (retry !== undefined && (!retry || typeof retry !== 'object' || Array.isArray(retry))) throw new TypeError('Saved retry policy must be an object');
+  const retryDelay = retry === undefined ? Math.max(30_000, normalizedCooldown * 2) : retry.maxDelayMs;
+  const normalizedRetryDelay = Number.isFinite(retryDelay) && retryDelay >= 1 ? Math.ceil(retryDelay) : retryDelay;
+  // Older policies stored fractional milliseconds. Round numeric delays up.
+  const recommendations = {
+    ...stored,
+    cooldownMs: { ...stored?.cooldownMs, value: normalizedCooldown },
+    retryPolicy: {
+      ...retry,
+      maxRetries: retry === undefined ? 3 : retry.maxRetries,
+      maxDelayMs: Math.min(MAX_RETRY_DELAY_MS, policyInteger(normalizedRetryDelay, 'retryPolicy.maxDelayMs', Number.MAX_SAFE_INTEGER)),
+    },
+  };
+  policyInteger(recommendations.safeRequestBudget?.value, 'safeRequestBudget', Number.MAX_SAFE_INTEGER);
+  policyInteger(recommendations?.maxInFlightRequests?.value, 'maxInFlightRequests', MAX_RECOMMENDED_CONCURRENCY);
   const leadingModel = exportJson.leadingModel ?? 'generic';
   return {
     ...saved,
     recommendations,
-    exportJson,
+    exportJson: exportJson.recommendations ? { ...exportJson, recommendations } : exportJson,
     leadingModel,
     isAmbiguous: Boolean(exportJson.isAmbiguous),
     modelGuidance: exportJson.modelGuidance ?? [],
-    clientCodeSnippet: generateClientCodeSnippet(recommendations, leadingModel),
+    clientCodeSnippet: generateClientCodeSnippet(recommendations),
     safeEffectiveLimit: recommendations.safeRequestBudget?.value,
     suggestedIntervalMs: recommendations.suggestedIntervalMs?.value,
     cooldownMs: recommendations.cooldownMs?.value,
@@ -289,8 +317,7 @@ function generateMarkdownReport({ profile, exportJson, leadingCandidate: _leadin
   return `# LimitScope Client Policy Advisory Report
 
 **API Profile:** ${profile.name ?? 'Registered API'}
-**Generated:** ${exportJson.generatedAt}
-**Inferred Leading Model:** \`${exportJson.leadingModel}\`
+${exportJson.generatedAt ? `**Generated:** ${exportJson.generatedAt}\n` : ''}**Inferred Leading Model:** \`${exportJson.leadingModel}\`
 **Ambiguity Status:** ${isAmbiguous ? '⚠️ Multiple Plausible Models' : '✅ Unique Leading Model'}
 
 ## 1. Pacing & Concurrency Recommendations
@@ -314,41 +341,54 @@ ${exportJson.modelGuidance.map((g) => `### ${g.title}\n${g.text}`).join('\n\n')}
 `;
 }
 
-function generateClientCodeSnippet(recommendations, _modelName) {
-  const interval = recommendations.suggestedIntervalMs.value;
-  const cooldown = recommendations.cooldownMs.value;
-  const queueLimit = recommendations.backpressureQueueSize.value;
+function policyInteger(value, name, max = MAX_POLICY_DELAY_MS, min = 1) {
+  if (!Number.isSafeInteger(value) || value < min || value > max) {
+    throw new RangeError(`Policy ${name} must be an integer from ${min} through ${max}`);
+  }
+  return value;
+}
+
+function generateClientCodeSnippet(recommendations) {
+  const interval = policyInteger(recommendations?.suggestedIntervalMs?.value, 'suggestedIntervalMs');
+  const cooldown = policyInteger(recommendations?.cooldownMs?.value, 'cooldownMs', MAX_POLICY_DELAY_MS, 0);
+  const queueLimit = policyInteger(recommendations?.backpressureQueueSize?.value, 'backpressureQueueSize', MAX_RECOMMENDED_QUEUE_SIZE);
+  const maxDelayMs = policyInteger(recommendations?.retryPolicy?.maxDelayMs, 'retryPolicy.maxDelayMs', MAX_RETRY_DELAY_MS);
+  const maxRetries = policyInteger(recommendations?.retryPolicy?.maxRetries, 'retryPolicy.maxRetries', 3, 0);
 
   return `// LimitScope pacing example. Verify the policy against your provider's rules.
 // Requests are serialized; automatic retries are limited to GET and HEAD.
-// Retry-After longer than one day halts this instance; review the provider limit before creating a new client.
+// A cooldown beyond the configured retry limit halts this instance. Review the provider limit before creating a new client.
 export class RateLimitedApiClient {
-  constructor({ baseUrl, fetchFn = fetch }) {
+  constructor({ baseUrl = '', fetchFn = fetch } = {}) {
     this.baseUrl = baseUrl;
     this.fetchFn = fetchFn;
     this.intervalMs = ${interval};
     this.cooldownMs = ${cooldown};
+    this.maxDelayMs = ${maxDelayMs};
+    this.maxRetries = ${maxRetries};
     this.queueLimit = ${queueLimit};
     this.queue = [];
     this.active = false;
     this.halted = false;
+    this.haltReason = null;
     this.timer = null;
     this.nextStart = 0;
   }
 
   request(path, options = {}) {
-    if (this.halted) return Promise.reject(new Error('Rate-limited client is halted after an excessive Retry-After'));
+    if (this.halted) return Promise.reject(new Error(this.haltReason));
     if (this.queue.length + Number(this.active) >= this.queueLimit) {
       return Promise.reject(new Error('Request queue is full'));
     }
     return new Promise((resolve, reject) => {
-      this.queue.push({ path, options, resolve, reject, retries: 0 });
+      this.queue.push({ path, options: options ?? {}, resolve, reject, retries: 0 });
       this._pump();
     });
   }
 
   destroy() {
     this.halted = true;
+    this.haltReason = 'Client destroyed';
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = null;
@@ -361,6 +401,7 @@ export class RateLimitedApiClient {
   _retryAfterMs(value) {
     if (!value) return 0;
     const seconds = Number(value);
+    if (seconds === Infinity) return null;
     if (Number.isFinite(seconds) && seconds >= 0) {
       const delay = seconds * 1000;
       return Number.isFinite(delay) && delay <= 86400000 ? delay : null;
@@ -381,27 +422,31 @@ export class RateLimitedApiClient {
     const item = this.queue.shift();
     this.active = true;
     this.nextStart = Date.now() + this.intervalMs;
-    Promise.resolve().then(() => this.fetchFn(this.baseUrl + item.path, item.options))
+    Promise.resolve().then(() => (0, this.fetchFn)(this.baseUrl + item.path, item.options))
       .then((response) => {
-        if (response.status === 429) {
-          const retryAfter = this._retryAfterMs(response.headers.get('retry-after'));
-          if (retryAfter === null) {
+        if (!this.halted && response?.status === 429) {
+          const retryAfter = this._retryAfterMs(response.headers?.get?.('retry-after'));
+          const delayFloor = Math.max(this.cooldownMs, retryAfter ?? 0);
+          if (retryAfter === null || delayFloor > this.maxDelayMs) {
             this.halted = true;
+            this.haltReason = 'Retry-After or policy cooldown exceeds the retry delay limit. Client halted.';
             item.resolve(response);
-            for (const pending of this.queue.splice(0)) pending.reject(new Error('Retry-After exceeds one day; client halted'));
+            for (const pending of this.queue.splice(0)) pending.reject(new Error(this.haltReason));
             return;
           }
           const jitter = Math.random() * this.cooldownMs * (2 ** item.retries);
-          this.nextStart = Math.max(this.nextStart, Date.now() + Math.max(this.cooldownMs, retryAfter) + jitter);
+          const retryDelay = Math.min(this.maxDelayMs, delayFloor + jitter);
+          this.nextStart = Math.max(this.nextStart, Date.now() + retryDelay);
           const method = (item.options.method ?? 'GET').toUpperCase();
-          if (!this.halted && (method === 'GET' || method === 'HEAD') && item.retries < 3) {
+          if ((method === 'GET' || method === 'HEAD') && item.retries < this.maxRetries) {
             item.retries += 1;
             this.queue.unshift(item);
             return;
           }
         }
         item.resolve(response);
-      }, item.reject)
+      })
+      .catch(item.reject)
       .finally(() => { this.active = false; this._pump(); });
   }
 }

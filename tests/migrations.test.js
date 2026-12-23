@@ -6,7 +6,7 @@ import { runMigrations } from '../src/db/migrate.js';
 test('readiness requires every authoritative Prisma migration, including auth/platform', () => {
   assert.deepEqual(
     [...REQUIRED_PRISMA_MIGRATIONS],
-    ['001_create_run_records', '002_api_observations', '003_auth_and_platform', '004_analysis_ownership', '005_session_activity', '006_lease_ownership'],
+    ['001_create_run_records', '002_api_observations', '003_auth_and_platform', '004_analysis_ownership', '005_session_activity', '006_lease_ownership', '007_schema_alignment'],
   );
   assert.doesNotThrow(() => assertRequiredMigrations([
     { migration_name: '001_create_run_records', finished_at: new Date(), rolled_back_at: null },
@@ -15,6 +15,7 @@ test('readiness requires every authoritative Prisma migration, including auth/pl
     { migration_name: '004_analysis_ownership', finished_at: new Date(), rolled_back_at: null },
     { migration_name: '005_session_activity', finished_at: new Date(), rolled_back_at: null },
     { migration_name: '006_lease_ownership', finished_at: new Date(), rolled_back_at: null },
+    { migration_name: '007_schema_alignment', finished_at: new Date(), rolled_back_at: null },
   ]));
   assert.throws(
     () => assertRequiredMigrations([

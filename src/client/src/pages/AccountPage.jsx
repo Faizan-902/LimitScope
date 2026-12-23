@@ -26,7 +26,7 @@ export default function AccountPage({ user, onSignOut, onShowAuth }) {
           <p>Sign in to access your account settings.</p>
         </div>
         <div className="panel empty-state">
-          <h3>Sign in to protect and synchronize your API telemetry</h3>
+          <h2>Sign in to protect and synchronize your API telemetry</h2>
           <p>Create an account or sign in to isolate your API profiles, persist custom client policies, and manage inspections securely.</p>
           <button type="button" className="btn-primary" onClick={onShowAuth}>
             Sign In / Create Account

@@ -16,12 +16,13 @@ export default function InspectPage({
   const [authAck, setAuthAck] = useState(false);
   const [inspecting, setInspecting] = useState(false);
   const [observing, setObserving] = useState(false);
-  const [obsCount, setObsCount] = useState(5);
-  const [obsInterval, setObsInterval] = useState(2000);
+  const [obsCount, setObsCount] = useState('5');
+  const [obsInterval, setObsInterval] = useState('2000');
   const [latestSnapshot, setLatestSnapshot] = useState(null);
   const [latestObsResult, setLatestObsResult] = useState(null);
   const [error, setError] = useState(null);
   const selectedRef = useRef(selectedId);
+  const verified = user?.emailVerified === true;
   const requestVersion = useRef(0);
 
   const loadProfile = useCallback(async (id) => {
@@ -61,7 +62,7 @@ export default function InspectPage({
   }, [activeProfileId, profiles, selectedId]);
 
   async function handleOneShotInspect() {
-    if (!selectedId || !authAck || loading || profileData?.id !== selectedId) return;
+    if (!verified || !selectedId || !authAck || loading || profileData?.id !== selectedId) return;
     setInspecting(true);
     setError(null);
     try {
@@ -78,14 +79,24 @@ export default function InspectPage({
   }
 
   async function handleControlledObserve() {
-    if (!selectedId || !authAck || loading || profileData?.id !== selectedId) return;
+    if (!verified || !selectedId || !authAck || loading || profileData?.id !== selectedId) return;
+    const requestCount = Number(obsCount);
+    const interArrivalMs = Number(obsInterval);
+    if (!/^\d+$/.test(obsCount) || !Number.isSafeInteger(requestCount) || requestCount < 2 || requestCount > 25) {
+      setError('Request count must be a whole number from 2 through 25.');
+      return;
+    }
+    if (!/^\d+$/.test(obsInterval) || !Number.isSafeInteger(interArrivalMs) || interArrivalMs < 2000 || interArrivalMs > 60000) {
+      setError('Interval must be a whole number from 2000 through 60000 milliseconds.');
+      return;
+    }
     setObserving(true);
     setError(null);
     try {
       const result = await api.observeProfile(selectedId, {
         authAck: true,
-        requestCount: obsCount,
-        interArrivalMs: obsInterval,
+        requestCount,
+        interArrivalMs,
       });
       if (selectedRef.current === selectedId) {
         setLatestObsResult(result);
@@ -108,6 +119,13 @@ export default function InspectPage({
         <p>Inspect reported rate-limit headers with single read-only requests or run controlled observation schedules.</p>
       </div>
 
+      {user && !verified && (
+        <div className="notice">
+          Verify your email before starting active inspection.
+          {onNavigate && <button type="button" className="button button-secondary" onClick={() => onNavigate('account')}>Open account settings</button>}
+        </div>
+      )}
+
       {error && (
         <div className="notice notice-error" role="alert">
           {error}
@@ -117,7 +135,7 @@ export default function InspectPage({
       {profiles.length === 0 ? (
         <div className="panel empty-state">
           <span className="empty-mark" aria-hidden="true">⌕</span>
-          <h3>No API Profiles Registered Yet</h3>
+          <h2>No API Profiles Registered Yet</h2>
           <p>
             {user
               ? 'Register an API profile with its target HTTPS endpoint to inspect live rate-limit headers with single read-only requests.'
@@ -193,7 +211,7 @@ export default function InspectPage({
             <div className="inspection-actions-grid">
           {/* One-Shot Inspection Card */}
           <div className="panel inspect-card">
-            <h3>One-Shot Inspection</h3>
+            <h2>One-Shot Inspection</h2>
             <p className="card-subtext">Sends exactly 1 read-only request to extract authoritative rate-limit headers.</p>
 
             <div className="form-group checkbox-group">
@@ -212,14 +230,14 @@ export default function InspectPage({
               type="button"
               className="btn-primary"
               onClick={handleOneShotInspect}
-              disabled={!authAck || loading || profileData?.id !== selectedId || inspecting || observing}
+              disabled={!verified || !authAck || loading || profileData?.id !== selectedId || inspecting || observing}
             >
               {inspecting ? 'Inspecting...' : 'Run One-Shot Inspection'}
             </button>
 
             {latestSnapshot && (
               <div className="snapshot-result-box">
-                <h4>Latest Inspection Snapshot</h4>
+                <h3>Latest Inspection Snapshot</h3>
                 <div className="snapshot-meta">
                   <span className={`status-pill status-${latestSnapshot.httpStatus === 200 ? 'ok' : 'warn'}`}>
                     HTTP {latestSnapshot.httpStatus}
@@ -261,7 +279,7 @@ export default function InspectPage({
 
           {/* Controlled Observation Run Card */}
           <div className="panel observe-card">
-            <h3>Controlled Observation Run</h3>
+            <h2>Controlled Observation Run</h2>
             <p className="card-subtext">Collects a bounded sequence of observations to observe limiter transitions.</p>
 
             <div className="form-row">
@@ -273,7 +291,7 @@ export default function InspectPage({
                   min={2}
                   max={25}
                   value={obsCount}
-                  onChange={(e) => setObsCount(Math.max(2, Math.min(25, Number(e.target.value))))}
+                  onChange={(e) => setObsCount(e.target.value)}
                   disabled={observing}
                 />
               </div>
@@ -284,9 +302,9 @@ export default function InspectPage({
                   type="number"
                   min={2000}
                   max={60000}
-                  step={500}
+                  step={1}
                   value={obsInterval}
-                  onChange={(e) => setObsInterval(Math.max(2000, Math.min(60000, Number(e.target.value))))}
+                  onChange={(e) => setObsInterval(e.target.value)}
                   disabled={observing}
                 />
               </div>
@@ -300,14 +318,14 @@ export default function InspectPage({
               type="button"
               className="btn-accent"
               onClick={handleControlledObserve}
-              disabled={!authAck || loading || profileData?.id !== selectedId || inspecting || observing}
+              disabled={!verified || !authAck || loading || profileData?.id !== selectedId || inspecting || observing}
             >
               {observing ? 'Collecting Observations...' : `Run Observation (${obsCount} requests)`}
             </button>
 
             {latestObsResult && (
               <div className="obs-result-box">
-                <h4>Observation Run Complete</h4>
+                <h3>Observation Run Complete</h3>
                 <p><strong>Stop Reason:</strong> {latestObsResult.stopReason}</p>
                 <p><strong>Observations Collected:</strong> {latestObsResult.observationCount}</p>
                 {onAnalyzeTrace && latestObsResult.trace && (

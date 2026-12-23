@@ -5,6 +5,8 @@ export const OUTBOUND_BUDGETS = Object.freeze({
   maxObservationRun: 25,
   profilePerHour: 30,
   profilePerDay: 100,
+  userPerHour: 30,
+  userPerDay: 100,
   hostPerHour: 30,
   hostPerDay: 100,
   globalPerHour: 60,
@@ -46,9 +48,9 @@ export function getDayWindowStart(now = new Date()) {
  * Atomically checks and reserves budget for an outbound inspection operation.
  * Fails closed if any quota is exhausted or if the database is unavailable.
  */
-export async function reserveOutboundBudget(repository, { profileId, host, count = 1, now = new Date() }) {
-  if (typeof profileId !== 'string' || !profileId.trim() || typeof host !== 'string' || !host.trim()) {
-    throw new ApiError(400, 'INVALID_BUDGET_SCOPE', 'Profile ID and Host are required to reserve budget');
+export async function reserveOutboundBudget(repository, { profileId, userId, host, count = 1, now = new Date() }) {
+  if (![profileId, userId, host].every((value) => typeof value === 'string' && value.trim())) {
+    throw new ApiError(400, 'INVALID_BUDGET_SCOPE', 'Profile, account, and host are required to reserve outbound budget');
   }
   if (!Number.isSafeInteger(count) || count < 1 || count > OUTBOUND_BUDGETS.maxObservationRun) {
     throw new ApiError(422, 'INVALID_BUDGET_COUNT', `Outbound reservation count must be an integer from 1 through ${OUTBOUND_BUDGETS.maxObservationRun}`);
@@ -62,12 +64,15 @@ export async function reserveOutboundBudget(repository, { profileId, host, count
 
   const hourStart = getHourWindowStart(now);
   const dayStart = getDayWindowStart(now);
-  const normalizedHost = host.toLowerCase().trim();
+  const normalizedHost = host.trim().toLowerCase().replace(/\.+$/, '');
+  if (!normalizedHost) throw new ApiError(400, 'INVALID_BUDGET_SCOPE', 'A valid host is required to reserve budget');
 
   const checks = [
     // 1. Profile limits
     { scopeType: 'profile', scopeKey: profileId, windowType: 'hour', windowStart: hourStart, limit: OUTBOUND_BUDGETS.profilePerHour },
     { scopeType: 'profile', scopeKey: profileId, windowType: 'day', windowStart: dayStart, limit: OUTBOUND_BUDGETS.profilePerDay },
+    { scopeType: 'user', scopeKey: userId, windowType: 'hour', windowStart: hourStart, limit: OUTBOUND_BUDGETS.userPerHour },
+    { scopeType: 'user', scopeKey: userId, windowType: 'day', windowStart: dayStart, limit: OUTBOUND_BUDGETS.userPerDay },
     // 2. Host limits (normalized)
     { scopeType: 'host', scopeKey: normalizedHost, windowType: 'hour', windowStart: hourStart, limit: OUTBOUND_BUDGETS.hostPerHour },
     { scopeType: 'host', scopeKey: normalizedHost, windowType: 'day', windowStart: dayStart, limit: OUTBOUND_BUDGETS.hostPerDay },
@@ -79,11 +84,12 @@ export async function reserveOutboundBudget(repository, { profileId, host, count
   const batchResult = await repository.checkAndReserveBudgetBatch(checks, count);
   if (!batchResult.allowed) {
     const check = batchResult.failedCheck;
-    const scopeLabel = check.scopeType === 'profile'
-      ? 'this API profile'
-      : check.scopeType === 'host'
-        ? `target host ${check.scopeKey}`
-        : 'the application overall';
+    const scopeLabel = {
+      profile: 'this API profile',
+      user: 'this account',
+      host: `target host ${check.scopeKey}`,
+      global: 'the application overall',
+    }[check.scopeType];
     throw new ApiError(429, 'OUTBOUND_BUDGET_EXHAUSTED',
       `Outbound request quota exhausted for ${scopeLabel} (${batchResult.current}/${check.limit} in current ${check.windowType}). Retry in the next window.`);
   }
@@ -99,7 +105,8 @@ export async function reserveOutboundBudget(repository, { profileId, host, count
  * - Pending queue: max 2 jobs
  * - Serverless-safe durable leases in PostgreSQL via repository
  */
-export async function acquireOutboundSlot({ isObservationRun = false, timeoutMs = 15000, repository = null, ttlMs = 30000 } = {}) {
+export async function acquireOutboundSlot({ isObservationRun = false, timeoutMs = 15000, repository = null, ttlMs = 30000, signal } = {}) {
+  signal?.throwIfAborted();
   const needsWait = () => (
     activeOutboundJobs >= MAX_GLOBAL_CONCURRENCY ||
     (isObservationRun && activeObservationRuns >= MAX_OBSERVATION_RUNS)
@@ -128,15 +135,21 @@ export async function acquireOutboundSlot({ isObservationRun = false, timeoutMs 
 
     try {
       await new Promise((resolve, reject) => {
+        const cleanup = () => {
+          clearInterval(interval);
+          signal?.removeEventListener('abort', onAbort);
+        };
+        const onAbort = () => { cleanup(); reject(signal.reason); };
         const interval = setInterval(() => {
           if (claimLocal()) {
-            clearInterval(interval);
+            cleanup();
             resolve();
           } else if (Date.now() - startTime >= timeoutMs) {
-            clearInterval(interval);
+            cleanup();
             reject(new ApiError(429, 'QUEUE_TIMEOUT', 'Timed out waiting for available outbound execution slot.'));
           }
         }, 100);
+        signal?.addEventListener('abort', onAbort, { once: true });
       });
     } finally {
       queuedJobs = Math.max(0, queuedJobs - 1);
@@ -146,12 +159,14 @@ export async function acquireOutboundSlot({ isObservationRun = false, timeoutMs 
   // Durable distributed lease coordination across serverless function instances
   const durableLeases = [];
   try {
+    signal?.throwIfAborted();
     if (repository?.acquireConcurrencyLease) {
       const globalLease = await repository.acquireConcurrencyLease({ leaseKey: 'global_outbound', ttlMs });
       if (!globalLease.allowed) {
         throw new ApiError(429, 'CONCURRENCY_LIMIT_EXCEEDED', 'Outbound inspection is currently in progress on another serverless instance. Global outbound concurrency is 1.');
       }
       durableLeases.push({ leaseKey: 'global_outbound', ownerToken: globalLease.ownerToken });
+      signal?.throwIfAborted();
 
       if (isObservationRun) {
         const obsLease = await repository.acquireConcurrencyLease({ leaseKey: 'observation_run', ttlMs });
@@ -159,6 +174,7 @@ export async function acquireOutboundSlot({ isObservationRun = false, timeoutMs 
           throw new ApiError(429, 'CONCURRENCY_LIMIT_EXCEEDED', 'A controlled observation run is already in progress on another serverless instance. Maximum active observation runs is 1.');
         }
         durableLeases.push({ leaseKey: 'observation_run', ownerToken: obsLease.ownerToken });
+        signal?.throwIfAborted();
       }
     }
   } catch (error) {

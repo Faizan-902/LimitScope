@@ -21,10 +21,10 @@ const constructors = Object.freeze({
 export const limiterNames = Object.freeze(Object.keys(constructors));
 
 export function createLimiter(model, parameters) {
-  const Limiter = constructors[model];
-  if (!Limiter) {
+  if (typeof model !== 'string' || !Object.hasOwn(constructors, model)) {
     throw new RangeError(`Unknown limiter model "${model}". Expected one of: ${limiterNames.join(', ')}`);
   }
 
+  const Limiter = constructors[model];
   return new Limiter(parameters);
 }

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createServer } from 'node:http';
+import { randomUUID } from 'node:crypto';
 import express from 'express';
 import cookieParser from 'cookie-parser';
 import { createAuthMiddleware } from '../src/server/auth/middleware.js';
@@ -55,6 +56,16 @@ function fixtureRepository() {
     async createUser(record) {
       users.set(record.email, record);
       return record;
+    },
+    async resolveGoogleIdentity({ provider, providerAccountId, email }) {
+      const account = await this.findAccountByProvider({ provider, providerAccountId });
+      if (account) return { user: account.user, accountCreated: false, accountLinked: false };
+      let user = users.get(email);
+      const accountCreated = !user;
+      if (user && !user.emailVerified) return null;
+      if (!user) user = await this.createUser({ id: randomUUID(), email, emailVerified: true, passwordHash: null });
+      await this.createAccount({ id: randomUUID(), userId: user.id, provider, providerAccountId });
+      return { user, accountCreated, accountLinked: !accountCreated };
     },
     async createSession(record) {
       sessions.set(record.sessionTokenHash, record);
@@ -783,6 +794,8 @@ test('Session cookies are secure outside local HTTP development', () => {
 
     const production = getCookieOptions({ nodeEnv: 'production' });
     assert.equal(production.secure, true);
+    process.env.LIMITSCOPE_ACCESS_MODE = 'local-only';
+    assert.equal(getCookieOptions({ nodeEnv: 'production' }).secure, false);
 
     process.env.LIMITSCOPE_ACCESS_MODE = 'hosted';
     const hosted = getCookieOptions({ nodeEnv: 'development' });

@@ -10,7 +10,28 @@ test('runtime defaults bind to loopback and use a finite local origin allowlist'
   assert.equal(config.port, 3000);
   assert.equal(config.accessMode, 'local-only');
   assert.equal(config.serveClient, false);
+  assert.equal(config.trustProxy, false);
   assert.ok(config.allowedOrigins.includes('http://127.0.0.1:5173'));
+});
+
+test('standalone hosted mode trusts only the immediate peer in configured proxy subnets', () => {
+  const environment = {
+    LIMITSCOPE_ACCESS_MODE: 'hosted', APP_ORIGIN: 'https://app.example.test',
+    SMTP_HOST: 'smtp.example.test', SMTP_PORT: '465', SMTP_SECURE: 'true',
+    SMTP_USER: 'mailer', SMTP_PASSWORD: 'placeholder-password', EMAIL_FROM: 'no-reply@example.test',
+  };
+  const defaults = readRuntimeConfig(environment).trustProxy;
+  assert.equal(defaults('::ffff:127.0.0.1', 0), true);
+  assert.equal(defaults('198.51.100.1', 0), false);
+  const trust = readRuntimeConfig({ ...environment, TRUSTED_PROXY_CIDRS: '192.0.2.0/24, 2001:db8:1::/48' }).trustProxy;
+  assert.equal(trust('192.0.2.50', 0), true);
+  assert.equal(trust('2001:db8:1::23', 0), true);
+  assert.equal(trust('192.0.2.50', 1), false);
+  assert.equal(trust('192.0.3.50', 0), false);
+  assert.equal(trust('hostname', 0), false);
+  for (const value of ['0.0.0.0/0', '::/0', '192.0.2.1/33', 'bad/24', '127.0.0.1', '192.0.2.0/24,']) {
+    assert.throws(() => readRuntimeConfig({ ...environment, TRUSTED_PROXY_CIDRS: value }), /TRUSTED_PROXY_CIDRS/);
+  }
 });
 
 test('the configured application port is always allowed as its own loopback browser origin', () => {

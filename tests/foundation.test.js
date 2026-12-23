@@ -8,7 +8,9 @@ test('project metadata declares the supported runtime and check scripts', async 
   const packageJson = JSON.parse(await readProjectFile('../package.json'));
 
   assert.equal(packageJson.engines.node, '^22.13.0 || >=24');
-  assert.equal(packageJson.scripts.test, 'node --test');
+  assert.equal(packageJson.scripts.test, 'node --test tests/*.test.js');
+  assert.equal(packageJson.scripts['test:integration'], 'node --test tests/integration/*.test.js');
+  assert.equal(packageJson.scripts['test:e2e'], 'node --test tests/e2e/*.test.js');
   assert.equal(packageJson.scripts.lint, 'eslint . --max-warnings=0');
 });
 

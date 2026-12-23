@@ -17,8 +17,8 @@ export class SlidingCounterLimiter extends BaseLimiter {
   _evaluate(timestampMs) {
     const { windowMs } = this.parameters;
     const nextWindowIndex = Math.floor(timestampMs / windowMs);
-    if (!Number.isFinite(nextWindowIndex)) {
-      throw new RangeError('timestampMs and windowMs produce a non-finite window index');
+    if (!Number.isSafeInteger(nextWindowIndex)) {
+      throw new RangeError('timestampMs and windowMs produce an unsafe window index');
     }
 
     if (this.windowIndex === null) {
@@ -31,10 +31,15 @@ export class SlidingCounterLimiter extends BaseLimiter {
       this.windowIndex = nextWindowIndex;
     }
 
-    const elapsedInCurrentWindowMs = timestampMs - (this.windowIndex * windowMs);
+    const windowStartMs = this.windowIndex * windowMs;
+    const elapsedInCurrentWindowMs = Math.max(0, timestampMs - windowStartMs);
     const previousWeight = Math.max(0, Math.min(1, 1 - (elapsedInCurrentWindowMs / windowMs)));
     const estimatedCount = this.currentWindowCount + (this.previousWindowCount * previousWeight);
-    const accepted = estimatedCount + 1 <= this.parameters.limit;
+    const headroom = this.parameters.limit - this.currentWindowCount - 1;
+    // Compare against the timestamp at which enough of the old count decays.
+    const accepted = headroom >= 0 && (headroom >= this.previousWindowCount
+      || (timestampMs > windowStartMs && timestampMs >= windowStartMs
+        + ((this.previousWindowCount - headroom) / this.previousWindowCount) * windowMs));
 
     if (accepted) this.currentWindowCount += 1;
 

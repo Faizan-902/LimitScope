@@ -5,6 +5,7 @@ export const REQUIRED_PRISMA_MIGRATIONS = Object.freeze([
   '004_analysis_ownership',
   '005_session_activity',
   '006_lease_ownership',
+  '007_schema_alignment',
 ]);
 
 export function assertRequiredMigrations(rows) {

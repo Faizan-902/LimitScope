@@ -16,8 +16,8 @@ export class ReferenceSlidingCounter extends ReferenceLimiter {
   decide(timestampMs) {
     const { windowMs } = this.parameters;
     const epoch = Math.floor(timestampMs / windowMs);
-    if (!Number.isFinite(epoch)) {
-      throw new RangeError('timestampMs and windowMs produce a non-finite window index');
+    if (!Number.isSafeInteger(epoch)) {
+      throw new RangeError('timestampMs and windowMs produce an unsafe window index');
     }
 
     if (this.epoch === null) {
@@ -28,10 +28,14 @@ export class ReferenceSlidingCounter extends ReferenceLimiter {
       this.epoch = epoch;
     }
 
-    const elapsed = timestampMs - (this.epoch * windowMs);
+    const epochStart = this.epoch * windowMs;
+    const elapsed = Math.max(0, timestampMs - epochStart);
     const previousWeight = Math.max(0, Math.min(1, 1 - (elapsed / windowMs)));
     const estimate = this.current + (this.previous * previousWeight);
-    const accepted = estimate + 1 <= this.parameters.limit;
+    const headroom = this.parameters.limit - this.current - 1;
+    const accepted = headroom >= 0 && (headroom >= this.previous
+      || (timestampMs > epochStart && timestampMs >= epochStart
+        + ((this.previous - headroom) / this.previous) * windowMs));
     if (accepted) this.current += 1;
 
     return {

@@ -20,6 +20,9 @@ export class SlidingLogLimiter extends BaseLimiter {
 
   _evaluate(timestampMs) {
     const cutoffMs = timestampMs - this.parameters.windowMs;
+    if (timestampMs > 0 && cutoffMs >= timestampMs) {
+      throw new RangeError('Window cutoff cannot be represented as an earlier time');
+    }
     while (
       this.firstActiveIndex < this.acceptedTimestampsMs.length
       && this.acceptedTimestampsMs[this.firstActiveIndex] <= cutoffMs

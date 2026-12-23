@@ -1,8 +1,14 @@
 import { randomUUID } from 'node:crypto';
-import { DatabaseCapacityError, DatabaseOperationError } from '../../../src/db/errors.js';
+import { DatabaseAccountConflictError, DatabaseCapacityError, DatabaseOperationError } from '../../../src/db/errors.js';
+import { PROFILE_HISTORY_LIMITS, PROFILE_IMPORT_LIMIT, STORAGE_LIMITS, USER_ANALYSIS_LIMITS, USER_RESOURCE_LIMITS } from '../../../src/db/repositories.js';
+
+function importSummary({ id, profile_id, source_format, observation_count, created_at }) {
+  return { id, profile_id, source_format, observation_count, created_at };
+}
 
 export function createMockRepository({ limits = {} } = {}) {
   let isReady = true;
+  const caps = { ...STORAGE_LIMITS, ...limits };
 
   const tables = {
     users: new Map(),
@@ -22,6 +28,19 @@ export function createMockRepository({ limits = {} } = {}) {
     leases: new Map(),
     auditEvents: [],
   };
+
+  function checkCapacity(resource, records, { userId, userLimit, profileId, profileLimit, ownerOf = (record) => record.userId } = {}) {
+    const values = [...records.values()];
+    if (records.size >= caps[resource]
+      || (userId && values.filter((record) => ownerOf(record) === userId).length >= userLimit)
+      || (profileId && values.filter((record) => record.profileId === profileId).length >= profileLimit)) {
+      throw new DatabaseCapacityError();
+    }
+  }
+
+  function assertProfileOwner(profileId, userId) {
+    if (!userId || tables.profiles.get(profileId)?.userId !== userId) throw new DatabaseOperationError();
+  }
 
   const repository = {
     tables,
@@ -43,9 +62,10 @@ export function createMockRepository({ limits = {} } = {}) {
       const normalized = email.toLowerCase().trim();
       for (const u of tables.users.values()) {
         if (u.email.toLowerCase().trim() === normalized) {
-          throw new DatabaseOperationError('User already exists');
+          throw new DatabaseAccountConflictError();
         }
       }
+      checkCapacity('users', tables.users);
       const user = {
         id,
         email: normalized,
@@ -105,7 +125,19 @@ export function createMockRepository({ limits = {} } = {}) {
     async findAccountByProvider({ provider, providerAccountId }) {
       if (!isReady) throw new DatabaseOperationError();
       const key = `${provider}:${providerAccountId}`;
-      return tables.accounts.get(key) ?? null;
+      const account = tables.accounts.get(key);
+      return account ? { ...account, user: { ...tables.users.get(account.userId) } } : null;
+    },
+
+    async resolveGoogleIdentity({ provider, providerAccountId, email }) {
+      const existing = await repository.findAccountByProvider({ provider, providerAccountId });
+      if (existing) return { user: existing.user, accountCreated: false, accountLinked: false };
+      let user = await repository.findUserByEmail(email);
+      const accountCreated = !user;
+      if (user && !user.emailVerified) return null;
+      if (!user) user = await repository.createUser({ email, emailVerified: true });
+      await repository.createAccount({ userId: user.id, provider, providerAccountId });
+      return { user, accountCreated, accountLinked: !accountCreated };
     },
 
     // --- Sessions ---
@@ -200,6 +232,33 @@ export function createMockRepository({ limits = {} } = {}) {
     },
 
     // --- Verification Tokens ---
+    async replaceAuthToken(kind, { tokenHash, email, expiresAt, expectedPasswordHash }) {
+      if (!isReady) throw new DatabaseOperationError();
+      const normalized = email.toLowerCase().trim();
+      const user = [...tables.users.values()].find((item) => item.email === normalized);
+      if (!user || (kind === 'verification' && user.emailVerified)
+        || (expectedPasswordHash !== undefined && user.passwordHash !== expectedPasswordHash)) return false;
+      const tokens = kind === 'verification' ? tables.verificationTokens : tables.passwordResetTokens;
+      for (const [key, record] of tokens) {
+        if (record.email === normalized) tokens.delete(key);
+      }
+      tokens.set(tokenHash, { id: randomUUID(), tokenHash, email: normalized, expiresAt });
+      return true;
+    },
+
+    async verifyEmailWithToken(tokenHash) {
+      if (!isReady) throw new DatabaseOperationError();
+      const record = tables.verificationTokens.get(tokenHash);
+      if (!record || record.expiresAt <= new Date()) return null;
+      const user = [...tables.users.values()].find((item) => item.email === record.email);
+      if (!user) return null;
+      user.emailVerified = true;
+      for (const [key, token] of tables.verificationTokens) {
+        if (token.email === user.email) tables.verificationTokens.delete(key);
+      }
+      return user.id;
+    },
+
     async createVerificationToken({ id = randomUUID(), tokenHash, email, expiresAt }) {
       if (!isReady) throw new DatabaseOperationError();
       const record = { id, tokenHash, email: email.toLowerCase().trim(), expiresAt: new Date(expiresAt) };
@@ -250,11 +309,13 @@ export function createMockRepository({ limits = {} } = {}) {
       if (!record) return false;
       if (new Date() >= record.expiresAt) return false;
 
-      const user = await repository.findUserByEmail(record.email);
+      const user = [...tables.users.values()].find((item) => item.email === record.email);
       if (!user) return false;
 
       // Single-use consumption
-      tables.passwordResetTokens.delete(tokenHash);
+      for (const [key, token] of tables.passwordResetTokens) {
+        if (token.email === user.email) tables.passwordResetTokens.delete(key);
+      }
 
       // Update password
       const u = tables.users.get(user.id);
@@ -290,9 +351,7 @@ export function createMockRepository({ limits = {} } = {}) {
     // --- API Profiles ---
     async createApiProfile({ id = randomUUID(), userId, name, baseUrl, notes = null, authAck = false }) {
       if (!isReady) throw new DatabaseOperationError();
-      if (limits.api_profiles && tables.profiles.size >= limits.api_profiles) {
-        throw new DatabaseCapacityError('API profile limit reached');
-      }
+      checkCapacity('api_profiles', tables.profiles, { userId, userLimit: USER_RESOURCE_LIMITS.api_profiles });
       const record = {
         id,
         userId,
@@ -313,14 +372,14 @@ export function createMockRepository({ limits = {} } = {}) {
     async listApiProfiles({ userId } = {}) {
       if (!isReady) throw new DatabaseOperationError();
       const all = [...tables.profiles.values()];
-      return userId ? all.filter((p) => p.userId === userId) : all;
+      return userId !== undefined ? all.filter((p) => p.userId === userId) : all;
     },
 
     async getApiProfile(id, { userId } = {}) {
       if (!isReady) throw new DatabaseOperationError();
       const p = tables.profiles.get(id);
       if (!p) return null;
-      if (userId && p.userId !== userId) return null;
+      if (userId !== undefined && p.userId !== userId) return null;
       return { ...p };
     },
 
@@ -328,7 +387,7 @@ export function createMockRepository({ limits = {} } = {}) {
       if (!isReady) throw new DatabaseOperationError();
       const p = tables.profiles.get(id);
       if (!p) return false;
-      if (userId && p.userId !== userId) return false;
+      if (userId !== undefined && p.userId !== userId) return false;
       tables.profiles.delete(id);
 
       // Cascade delete imports, snapshots, policies
@@ -342,43 +401,51 @@ export function createMockRepository({ limits = {} } = {}) {
           tables.snapshots.delete(snapId);
         }
       }
-      tables.policies.delete(id);
+      for (const [policyId, policy] of tables.policies) {
+        if (policy.profileId === id) tables.policies.delete(policyId);
+      }
       return true;
     },
 
     // --- Observation Imports ---
     async createObservationImport({ id = randomUUID(), profileId, format, trace, records }) {
       if (!isReady) throw new DatabaseOperationError();
-      if (limits.observation_imports && tables.imports.size >= limits.observation_imports) {
-        throw new DatabaseCapacityError('Observation imports limit reached');
-      }
+      const profile = tables.profiles.get(profileId);
+      if (!profile) throw new DatabaseOperationError();
+      checkCapacity('api_observation_imports', tables.imports, {
+        userId: profile.userId,
+        userLimit: USER_RESOURCE_LIMITS.api_observation_imports,
+        profileId,
+        profileLimit: PROFILE_IMPORT_LIMIT,
+        ownerOf: (record) => tables.profiles.get(record.profileId)?.userId,
+      });
       const record = {
         id,
         profileId,
         profile_id: profileId,
-        format,
         source_format: format,
-        observation_count: records?.length ?? trace?.observations?.length ?? 0,
+        observation_count: records.length,
         trace,
         records,
-        createdAt: new Date().toISOString(),
-        created_at: new Date().toISOString(),
+        created_at: new Date(),
       };
       tables.imports.set(id, record);
-      return { ...record };
+      return importSummary(record);
     },
 
     async getObservationImport(id) {
       if (!isReady) throw new DatabaseOperationError();
       const imp = tables.imports.get(id);
-      return imp ? { ...imp } : null;
+      return imp ? { ...importSummary(imp), trace: imp.trace, records: imp.records } : null;
     },
 
     async listObservationImports(profileId) {
       if (!isReady) throw new DatabaseOperationError();
-      return [...tables.imports.values()].filter(
-        (i) => i.profileId === profileId || i.profile_id === profileId
-      );
+      return [...tables.imports.values()]
+        .filter((item) => item.profileId === profileId)
+        .sort((a, b) => b.created_at - a.created_at || b.id.localeCompare(a.id))
+        .slice(0, 100)
+        .map(importSummary);
     },
 
     async deleteObservationImport(id, profileId) {
@@ -393,27 +460,31 @@ export function createMockRepository({ limits = {} } = {}) {
     async createInspectionSnapshot({
       id = randomUUID(),
       profileId,
-      userId = null,
-      inspectedUrl = '',
-      httpStatus = 200,
-      rateLimitHeaders = {},
-      rawHeaders = {},
-      responseSnippet = null,
-      latencyMs = 0,
-      createdAt = new Date(),
+      userId,
+      targetUrl,
+      httpStatus,
+      durationMs,
+      rateLimitHeaders,
+      rawHeaders,
+      extractedLimits = null,
     }) {
       if (!isReady) throw new DatabaseOperationError();
+      assertProfileOwner(profileId, userId);
+      checkCapacity('inspection_snapshots', tables.snapshots, {
+        userId, userLimit: USER_RESOURCE_LIMITS.inspection_snapshots,
+        profileId, profileLimit: PROFILE_HISTORY_LIMITS.inspection_snapshots,
+      });
       const snapshot = {
         id,
         profileId,
         userId,
-        inspectedUrl,
+        targetUrl,
         httpStatus,
+        durationMs,
         rateLimitHeaders,
         rawHeaders,
-        responseSnippet,
-        latencyMs,
-        createdAt: new Date(createdAt),
+        extractedLimits,
+        createdAt: new Date(),
       };
       tables.snapshots.set(id, snapshot);
       return { ...snapshot };
@@ -424,7 +495,7 @@ export function createMockRepository({ limits = {} } = {}) {
       return [...tables.snapshots.values()]
         .filter((s) => s.profileId === profileId)
         .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
-        .slice(0, limit);
+        .slice(0, Math.min(limit, 100));
     },
 
     async getInspectionSnapshot(id) {
@@ -434,8 +505,13 @@ export function createMockRepository({ limits = {} } = {}) {
     },
 
     // --- Client Policies ---
-    async saveClientPolicy({ id = randomUUID(), profileId, userId = null, recommendations, exportJson, markdownReport }) {
+    async saveClientPolicy({ id = randomUUID(), profileId, userId, recommendations, exportJson, markdownReport }) {
       if (!isReady) throw new DatabaseOperationError();
+      assertProfileOwner(profileId, userId);
+      checkCapacity('client_policies', tables.policies, {
+        userId, userLimit: USER_RESOURCE_LIMITS.client_policies,
+        profileId, profileLimit: PROFILE_HISTORY_LIMITS.client_policies,
+      });
       const policy = {
         id,
         profileId,
@@ -445,24 +521,30 @@ export function createMockRepository({ limits = {} } = {}) {
         markdownReport,
         createdAt: new Date(),
       };
-      tables.policies.set(profileId, policy);
+      tables.policies.set(id, policy);
       return { ...policy };
     },
 
     async getClientPolicy(profileId) {
       if (!isReady) throw new DatabaseOperationError();
-      const policy = tables.policies.get(profileId);
+      const [policy] = [...tables.policies.values()].reverse()
+        .filter((item) => item.profileId === profileId)
+        .sort((a, b) => b.createdAt - a.createdAt);
       return policy ? { ...policy } : null;
     },
 
     async listClientPolicies(userId) {
       if (!isReady) throw new DatabaseOperationError();
-      return [...tables.policies.values()].filter((p) => !userId || p.userId === userId);
+      return [...tables.policies.values()].reverse()
+        .filter((record) => userId === undefined || record.userId === userId)
+        .sort((a, b) => b.createdAt - a.createdAt)
+        .slice(0, 100);
     },
 
     // --- Simulations ---
     async createSimulation({ id = randomUUID(), userId, model, parameters, trace }) {
       if (!isReady) throw new DatabaseOperationError();
+      checkCapacity('simulation_runs', tables.simulations, { userId, userLimit: USER_ANALYSIS_LIMITS.simulation_runs });
       const record = { id, userId, model, parameters, trace, createdAt: new Date() };
       tables.simulations.set(id, record);
       return { id, createdAt: record.createdAt };
@@ -479,6 +561,7 @@ export function createMockRepository({ limits = {} } = {}) {
     // --- Inferences ---
     async createInference({ id = randomUUID(), userId, traceHash, candidateCount, evaluationCount, result }) {
       if (!isReady) throw new DatabaseOperationError();
+      checkCapacity('inference_runs', tables.inferences, { userId, userLimit: USER_ANALYSIS_LIMITS.inference_runs });
       const record = {
         id,
         userId,
@@ -504,6 +587,7 @@ export function createMockRepository({ limits = {} } = {}) {
     // --- Experiments ---
     async createExperiment({ id = randomUUID(), userId, traceHash, candidateCount, evaluationCount, result }) {
       if (!isReady) throw new DatabaseOperationError();
+      checkCapacity('experiment_results', tables.experiments, { userId, userLimit: USER_ANALYSIS_LIMITS.experiment_results });
       const record = {
         id,
         userId,
@@ -529,6 +613,7 @@ export function createMockRepository({ limits = {} } = {}) {
     // --- Benchmarks ---
     async createBenchmark({ id = randomUUID(), userId, seed, summary, trialCount }) {
       if (!isReady) throw new DatabaseOperationError();
+      checkCapacity('benchmark_summaries', tables.benchmarks, { userId, userLimit: USER_ANALYSIS_LIMITS.benchmark_summaries });
       const record = { id, userId, seed, summary, trialCount, createdAt: new Date() };
       tables.benchmarks.set(id, record);
       return { id, createdAt: record.createdAt };
@@ -552,7 +637,7 @@ export function createMockRepository({ limits = {} } = {}) {
     // --- Analysis Deletions ---
     async deleteAnalysis(kind, id, userId) {
       if (!isReady) throw new DatabaseOperationError();
-      const targetTable = tables[kind];
+      const targetTable = { simulation: tables.simulations, inference: tables.inferences, experiment: tables.experiments, benchmark: tables.benchmarks }[kind];
       if (!targetTable) return false;
       const record = targetTable.get(id);
       if (!record || record.userId !== userId) return false;

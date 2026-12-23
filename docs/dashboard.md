@@ -1,53 +1,41 @@
 # Dashboard
 
-The frontend is a React app served by Vite from `src/client/`. It does not import simulation or PostgreSQL modules. The browser sends same-origin `/api/v1` requests through the Vite proxy to Express on `127.0.0.1:3000`.
+The React app lives in `src/client/`. It formats observable traces in the browser and sends analysis and persistence work to Express. During development, Vite proxies same-origin `/api/v1` requests to `127.0.0.1:3000`. Hosted deployments use the same API paths.
 
 ## Workspaces
 
-- **Overview** checks the API liveness endpoint, lists the latest five benchmark summaries, shows results created in the current browser session, and lets a user retrieve any persisted record by its returned UUID.
-- **Simulation** configures one of five models, a supported Phase 2 workload, request count, virtual duration, optional workload seed, and optional seeded observation noise. It shows the saved run ID, trace metadata, request-order outcome plot, and timestamped observation table. “Use in inference” opens the inference workspace while retaining the trace.
-- **Inference** accepts the most recent simulation or a pasted trace, builds a finite parameter grid for selected models, displays a local candidate/evaluation estimate, then calls the existing inference endpoint. Results include the backend ranking, predicted outcomes, tied-best rows, and separate model, parameter, and observational-equivalence explanations.
-- **Experiment selection** can use the most recent inference result with its matching trace, or a selected trace and candidate grid. It displays the backend’s recommended virtual timestamps, separation score, candidate predictions, and outcome groups. Explanatory copy is derived from the returned groups and separation counts; the client does not implement schedule-selection logic.
-- **Benchmarks** runs only the server’s fixed benchmark, displays its measured summary and trial timings, and lists/retrieves saved benchmark summaries through the documented API.
+Paths in the table are relative to `/api/v1`.
 
-## Observable traces
+| View | What it does | Main API calls |
+| --- | --- | --- |
+| Overview | Shows API liveness and database readiness separately. Signed-in users see recent benchmarks and can look up a saved analysis by UUID. | `GET /health`, `GET /ready`, `GET /benchmarks`, analysis record lookups |
+| API observations | Registers private profile metadata, previews passive CSV or JSON, and opens or deletes saved imports. | `/api-profiles`, `/api-profiles/:id/import-preview`, `/api-profiles/:id/imports`, `/observation-imports/:id` |
+| Inspect API | Shows reported headers and offers bounded active inspection to verified profile owners with permission to test the endpoint. | `/api-profiles/:id/inspect`, `/api-profiles/:id/observe`, `/api-profiles/:id/inspections` |
+| Simulation | Generates a virtual trace from one of five limiter models. Supports seeded random workloads, observation noise, and transfer to inference. | `POST /simulations`, `DELETE /simulations/:id` |
+| Inference | Compares a finite parameter grid with a saved, simulated, or pasted trace. Shows ranked candidates and ambiguity evidence. | `POST /inference`, `DELETE /inference/:id` |
+| Experiment selection | Ranks virtual schedules against an eligible saved inference or a supplied grid. Shows predictions and candidate separation. | `POST /experiments`, `DELETE /experiments/:id` |
+| Benchmarks | Runs the fixed synthetic suite and presents saved summaries and trial metrics. | `POST /benchmarks`, `GET /benchmarks`, `GET /benchmarks/:id`, `DELETE /benchmarks/:id` |
+| Client Policy Advisor | Restores or generates pacing and backoff guidance, exports policy files, and compares virtual policy outcomes. | `GET/POST /api-profiles/:id/policy`, `POST /api-profiles/:id/simulate-policy` |
+| Compare APIs | Compares two owned profiles using available inspection, observation, and policy evidence. | `POST /api-profiles/compare` |
+| History | Lists saved imports and inspection snapshots by profile. Reports quota changes when both snapshots contain a limit. | `GET /api-profiles/:id` |
+| Account | Shows account identity and verification status. Supports resending verification and signing out. | `GET /auth/me`, `POST /auth/resend-verification`, `POST /auth/signout` |
+| Sign in and registration | Handles email/password signup, sign-in, verification, password recovery, and optional Google sign-in. | `/auth/*` |
 
-Before inference or experiment selection, `buildObservableTrace` copies only `schemaVersion`, the known trace metadata fields, and each observation’s `requestId`, `timestampMs`, and `accepted` value. Unknown top-level, metadata, workload, noise, and observation fields are discarded. The backend still performs the authoritative validation. No hidden truth or limiter configuration is sent with the trace.
+## Observable traces and saved records
 
-## Saved data and limits
+The browser copies known trace metadata and each observation’s ID, timestamp, and accepted outcome before submitting inference or experiment selection. The server validates the full observable payload and applies the computation bounds. Among analysis runs, benchmarks have a list endpoint. Individual simulation, inference, and experiment runs can be looked up by UUID. [API reference](api.md)
 
-Simulation, inference, experiment, and benchmark operations display the IDs returned by the API. Only benchmarks have a list endpoint; the other record types can be retrieved by UUID through their existing `GET` routes. The dashboard does not invent historical listings for those records.
+Verification and password-reset email links open the matching form and prefill a single-use token. A workspace session that expires clears private state and prompts the user to sign in again. Browser API requests use same-origin cookies and the CSRF token for authenticated writes.
 
-The UI mirrors server limits to give early feedback: 2,000 simulation requests, 100 inference candidates, 25,000 inference candidate-request evaluations, 20 experiment candidates, and at most 20 schedules with up to 10 requests each. Server validation remains authoritative. The backend’s finite search grid and fixed benchmark remain the source of computation and scores.
+## Run locally
 
-Authentication is available in both access modes. The dashboard shows a sign-in
-gate where a workspace requires an account, supports email/password and optional
-Google sign-in, and shows verification/reset forms. Verification and reset email
-links use `?page=auth&mode=verify|reset&token=…`; `AuthPage` opens the matching
-form and prefills the token. The frontend has no API-key or database environment
-variables, and the stylesheet uses local system font stacks without remote assets.
-
-## Commands
-
-Start PostgreSQL, set `DATABASE_URL` and `DIRECT_URL` in a local `.env`, then:
+Start PostgreSQL and set `DATABASE_URL` and `DIRECT_URL` in a local `.env`.
 
 ```sh
+npm ci
+npx prisma generate
 npx prisma migrate deploy
 npm start
 ```
 
-In another terminal:
-
-```sh
-npm run dev
-```
-
-Open `http://127.0.0.1:5173`. Verify the frontend with `npm run test:frontend`
-and build it with `npm run build`. Vite writes the static build to `dist/client`;
-`vercel.json` configures the hosted build and static output.
-
-Do not open `src/client/index.html` directly from the filesystem. The React module
-entry point requires an HTTP server. The built entry has no localhost
-instructions; it asks the browser to enable JavaScript when needed. If Express or
-PostgreSQL is unavailable during development, Vite still serves the dashboard and
-the UI displays a hosted-safe service error rather than local setup commands.
+Run `npm run dev` in a second terminal and open [the local dashboard](http://127.0.0.1:5173). Run `npm run test:frontend` to check the UI or `npm run build` to write the static bundle to `dist/client`. Serve the frontend over HTTP so the browser can load its JavaScript modules.

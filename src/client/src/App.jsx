@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { api } from './api/client.js';
+import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { api, SESSION_EXPIRED_EVENT } from './api/client.js';
 import { Layout } from './components/Layout.jsx';
 import OverviewPage from './pages/OverviewPage.jsx';
 import SimulationPage from './pages/SimulationPage.jsx';
@@ -32,11 +32,9 @@ const VALID_PAGES = new Set([
 function getInitialPage(initialPage) {
   if (typeof window !== 'undefined') {
     const qPage = new URLSearchParams(window.location.search).get('page');
-    if (VALID_PAGES.has(qPage)) return qPage;
-    if (window.location?.pathname) {
-      const path = window.location.pathname.replace(/^\/+|\/+$/g, '');
-      if (VALID_PAGES.has(path)) return path;
-    }
+    if (qPage !== null) return qPage;
+    const path = window.location.pathname.replace(/^\/+|\/+$/g, '');
+    if (path) return path;
   }
   return initialPage;
 }
@@ -45,7 +43,7 @@ export default function App({ initialPage = 'overview' }) {
   const [page, setPage] = useState(() => getInitialPage(initialPage));
 
   const navigate = useCallback((newPage) => {
-    const targetPage = VALID_PAGES.has(newPage) ? newPage : 'overview';
+    const targetPage = typeof newPage === 'string' ? newPage : 'overview';
     setPage(targetPage);
     if (typeof window !== 'undefined' && window.history?.pushState) {
       try {
@@ -65,14 +63,7 @@ export default function App({ initialPage = 'overview' }) {
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    const onPop = (e) => {
-      const statePage = e.state?.page;
-      if (statePage && VALID_PAGES.has(statePage)) {
-        setPage(statePage);
-      } else {
-        setPage(getInitialPage('overview'));
-      }
-    };
+    const onPop = () => setPage(getInitialPage('overview'));
     window.addEventListener('popstate', onPop);
     return () => window.removeEventListener('popstate', onPop);
   }, []);
@@ -89,9 +80,16 @@ export default function App({ initialPage = 'overview' }) {
   const [importedTrace, setImportedTrace] = useState(null);
   const [importedTraceSource, setImportedTraceSource] = useState(null);
   const [inferenceTraceSource, setInferenceTraceSource] = useState(null);
+  const evidence = useRef({});
   const [authError, setAuthError] = useState('');
+  const [verificationPending, setVerificationPending] = useState(false);
   const authGeneration = useRef(0);
+  const profileLoadVersion = useRef(0);
   const renderGeneration = authGeneration.current;
+
+  useLayoutEffect(() => {
+    evidence.current = { imported: importedTraceSource, inference: inferenceTraceSource, inferenceId: latestInference?.id };
+  }, [importedTraceSource, inferenceTraceSource, latestInference?.id]);
 
   const clearWorkspace = useCallback(() => {
     setProfiles([]); setActiveProfileId(''); setLatestSimulation(null); setLatestInference(null);
@@ -100,6 +98,19 @@ export default function App({ initialPage = 'overview' }) {
   }, []);
 
   const activeTraceLabel = importedTrace ? 'Imported observations' : 'Latest simulation trace';
+
+  useEffect(() => {
+    if (!user?.id) return;
+    const expireSession = () => {
+      authGeneration.current += 1;
+      clearWorkspace();
+      setUser(null);
+      setVerificationPending(false);
+      setAuthError('Your session expired. Sign in to use your saved workspace.');
+    };
+    window.addEventListener(SESSION_EXPIRED_EVENT, expireSession);
+    return () => window.removeEventListener(SESSION_EXPIRED_EVENT, expireSession);
+  }, [clearWorkspace, user?.id]);
 
   const checkConnection = useCallback(async () => {
     setConnection((prev) => ({ ...prev, state: 'checking', message: '' }));
@@ -118,27 +129,31 @@ export default function App({ initialPage = 'overview' }) {
     }
   }, []);
 
-  const loadCurrentUser = useCallback(async () => {
+  const loadCurrentUser = useCallback(async (expectedUserId = null) => {
     const generation = authGeneration.current;
     try {
       const res = await api.me();
       if (generation !== authGeneration.current) return;
-      if (res?.user) {
-        setUser(res.user);
-      } else {
-        setUser(null);
+      const currentUser = res?.user ?? null;
+      if (expectedUserId && currentUser?.id !== expectedUserId) {
+        authGeneration.current += 1;
+        clearWorkspace();
+      }
+      setUser(currentUser);
+      if (!currentUser || currentUser.emailVerified || (expectedUserId && currentUser.id !== expectedUserId)) {
+        setVerificationPending(false);
       }
     } catch {
-      if (generation !== authGeneration.current) return;
-      setUser(null);
+      // A transient status request failure does not invalidate an existing session.
     }
-  }, []);
+  }, [clearWorkspace]);
 
   const loadProfiles = useCallback(async () => {
     const generation = authGeneration.current;
+    const version = ++profileLoadVersion.current;
     try {
       const res = await api.listApiProfiles();
-      if (generation !== authGeneration.current) return;
+      if (generation !== authGeneration.current || version !== profileLoadVersion.current) return;
       const items = Array.isArray(res?.items) ? res.items : [];
       setProfiles(items);
       setActiveProfileId((current) => {
@@ -146,7 +161,7 @@ export default function App({ initialPage = 'overview' }) {
         return items[0]?.id ?? '';
       });
     } catch {
-      if (generation !== authGeneration.current) return;
+      if (generation !== authGeneration.current || version !== profileLoadVersion.current) return;
       setProfiles([]);
       setActiveProfileId('');
     }
@@ -155,8 +170,11 @@ export default function App({ initialPage = 'overview' }) {
   useEffect(() => {
     checkConnection();
     loadCurrentUser();
-    loadProfiles();
-  }, [checkConnection, loadCurrentUser, loadProfiles]);
+  }, [checkConnection, loadCurrentUser]);
+
+  useEffect(() => {
+    if (user?.id) loadProfiles();
+  }, [loadProfiles, user?.id]);
 
   const [returnPage, setReturnPage] = useState(null);
 
@@ -167,32 +185,42 @@ export default function App({ initialPage = 'overview' }) {
 
   const handleSignOut = useCallback(async () => {
     const generation = authGeneration.current;
+    let revocationUnconfirmed = false;
     setAuthError('');
     try {
       await api.signout();
     } catch (error) {
-      if (generation === authGeneration.current) setAuthError(`Could not sign out: ${error.message}`);
-      return;
+      if (generation !== authGeneration.current) return;
+      // The server can clear browser cookies before database revocation fails.
+      const status = await api.me().catch(() => null);
+      if (generation !== authGeneration.current) return;
+      if (status?.authenticated !== false) {
+        setAuthError(`Could not sign out: ${error.message}`);
+        return;
+      }
+      revocationUnconfirmed = true;
     }
     if (generation !== authGeneration.current) return;
     authGeneration.current += 1;
     clearWorkspace();
     setUser(null);
+    setVerificationPending(false);
+    if (revocationUnconfirmed) {
+      setAuthError('Signed out in this browser. Server session revocation could not be confirmed.');
+    }
     navigate('overview');
   }, [clearWorkspace, navigate]);
 
-  const handleAuthSuccess = useCallback(async (newUser) => {
+  const handleAuthSuccess = useCallback((newUser, { verificationPending = false } = {}) => {
     authGeneration.current += 1;
-    const generation = authGeneration.current;
     clearWorkspace();
     setAuthError('');
     setUser(newUser);
-    await loadProfiles();
-    if (generation !== authGeneration.current) return;
+    setVerificationPending(verificationPending);
     const destination = returnPage && VALID_PAGES.has(returnPage) && returnPage !== 'auth' ? returnPage : 'overview';
     setReturnPage(null);
     navigate(destination);
-  }, [clearWorkspace, loadProfiles, navigate, returnPage]);
+  }, [clearWorkspace, navigate, returnPage]);
 
   const handleInferenceComplete = useCallback((result, trace, searchSpace, source) => {
     if (renderGeneration !== authGeneration.current) return;
@@ -243,6 +271,30 @@ export default function App({ initialPage = 'overview' }) {
     navigate('inference');
   }, [navigate, renderGeneration]);
 
+  function clearRemovedEvidence(field, id) {
+    if (evidence.current.imported?.[field] === id) {
+      setImportedTrace(null);
+      setImportedTraceSource(null);
+    }
+    if (evidence.current.inference?.[field] === id) clearInference();
+  }
+
+  function clearInference() {
+    setLatestInference(null);
+    setLatestInferenceTrace(null);
+    setLatestSearchSpace(null);
+    setLatestExperiment(null);
+    setInferenceTraceSource(null);
+  }
+
+  function handleProfileDeleted(id) {
+    if (renderGeneration !== authGeneration.current) return;
+    profileLoadVersion.current += 1;
+    setProfiles((current) => current.filter((item) => item.id !== id));
+    setActiveProfileId((current) => current === id ? '' : current);
+    clearRemovedEvidence('profileId', id);
+  }
+
   let view;
   if (page === 'simulation') {
     view = (
@@ -252,6 +304,9 @@ export default function App({ initialPage = 'overview' }) {
         latestSimulation={latestSimulation}
         onSimulationComplete={handleSimulationComplete}
         onUseTrace={() => navigate('inference')}
+        onDelete={(id) => {
+          if (renderGeneration === authGeneration.current) setLatestSimulation((current) => current?.id === id ? null : current);
+        }}
       />
     );
   } else if (page === 'inference') {
@@ -265,6 +320,9 @@ export default function App({ initialPage = 'overview' }) {
         latestInference={latestInference}
         onInferenceComplete={handleInferenceComplete}
         onNavigateToPolicy={() => navigate('policy')}
+        onDelete={(id) => {
+          if (renderGeneration === authGeneration.current && evidence.current.inferenceId === id) clearInference();
+        }}
       />
     );
   } else if (page === 'experiments') {
@@ -279,6 +337,9 @@ export default function App({ initialPage = 'overview' }) {
         latestSearchSpace={latestSearchSpace}
         latestExperiment={latestExperiment}
         onExperimentComplete={handleExperimentComplete}
+        onDelete={(id) => {
+          if (renderGeneration === authGeneration.current) setLatestExperiment((current) => current?.id === id ? null : current);
+        }}
       />
     );
   } else if (page === 'benchmarks') {
@@ -288,6 +349,9 @@ export default function App({ initialPage = 'overview' }) {
         onShowAuth={() => showAuth('benchmarks')}
         latestBenchmark={latestBenchmark}
         onBenchmarkComplete={handleBenchmarkComplete}
+        onDelete={(id) => {
+          if (renderGeneration === authGeneration.current) setLatestBenchmark((current) => current?.id === id ? null : current);
+        }}
       />
     );
   } else if (page === 'observations') {
@@ -298,7 +362,13 @@ export default function App({ initialPage = 'overview' }) {
         onShowAuth={() => showAuth('observations')}
         onNavigate={navigate}
         onAnalyze={handleImportedTrace}
-        onProfileCreated={loadProfiles}
+        onProfileCreated={() => {
+          if (renderGeneration === authGeneration.current) loadProfiles();
+        }}
+        onProfileDeleted={handleProfileDeleted}
+        onImportDeleted={(id) => {
+          if (renderGeneration === authGeneration.current) clearRemovedEvidence('importId', id);
+        }}
       />
     );
   } else if (page === 'inspect') {
@@ -352,6 +422,7 @@ export default function App({ initialPage = 'overview' }) {
       <div className="auth-view-container">
         <AuthPage
           onAuthSuccess={handleAuthSuccess}
+          onEmailVerified={user ? () => loadCurrentUser(user.id) : undefined}
           onCancel={() => navigate('overview')}
         />
       </div>
@@ -392,10 +463,12 @@ export default function App({ initialPage = 'overview' }) {
       connection={{ ...connection, retry: checkConnection }}
       user={user}
       onShowAuth={() => showAuth(page)}
-      onSignOut={handleSignOut}
     >
       {authError && <div className="notice notice-error" role="alert">{authError}</div>}
-      {view}
+      {verificationPending && user && !user.emailVerified && (
+        <div className="notice notice-info" role="status">Check your email for a verification link.</div>
+      )}
+      <Fragment key={`${user?.id ?? 'guest'}:${renderGeneration}`}>{view}</Fragment>
     </Layout>
   );
 }

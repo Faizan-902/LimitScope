@@ -35,7 +35,7 @@ export const MODELS = Object.freeze({
     label: 'Token bucket',
     description: 'Consumes tokens and refills the bucket at a configured rate.',
     parameters: [
-      { key: 'capacity', label: 'Bucket capacity', min: 0.01, step: 'any' },
+      { key: 'capacity', label: 'Bucket capacity', min: 1, step: 'any' },
       { key: 'refillRatePerSecond', label: 'Refill rate (tokens/sec)', min: 0.01, step: 'any' },
     ],
     defaults: { capacity: 5, refillRatePerSecond: 2 },

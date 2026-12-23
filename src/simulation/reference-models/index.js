@@ -23,9 +23,9 @@ const referenceConstructors = Object.freeze({
 export const referenceModelNames = Object.freeze(Object.keys(referenceConstructors));
 
 export function createReferenceModel(model, parameters) {
-  const Constructor = referenceConstructors[model];
-  if (!Constructor) {
+  if (typeof model !== 'string' || !Object.hasOwn(referenceConstructors, model)) {
     throw new RangeError(`Unknown reference model "${model}". Expected one of: ${referenceModelNames.join(', ')}`);
   }
+  const Constructor = referenceConstructors[model];
   return new Constructor(parameters);
 }

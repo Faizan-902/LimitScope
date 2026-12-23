@@ -14,8 +14,8 @@ export class ReferenceFixedWindow extends ReferenceLimiter {
 
   decide(timestampMs) {
     const epoch = Math.floor(timestampMs / this.parameters.windowMs);
-    if (!Number.isFinite(epoch)) {
-      throw new RangeError('timestampMs and windowMs produce a non-finite window index');
+    if (!Number.isSafeInteger(epoch)) {
+      throw new RangeError('timestampMs and windowMs produce an unsafe window index');
     }
     if (epoch !== this.activeEpoch) {
       this.activeEpoch = epoch;

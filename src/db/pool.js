@@ -1,40 +1,20 @@
 import pg from 'pg';
-import { isIP } from 'node:net';
-import { DatabaseConfigurationError } from './errors.js';
+import { databaseUrl, DATABASE_LIMITS } from './connection-config.js';
 
 const { Pool } = pg;
 
-function isLocalDatabase(hostname) {
-  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  return host === '' || host === 'localhost' || host.endsWith('.localhost') || host === '::1'
-    || (isIP(host) === 4 && host.startsWith('127.'));
-}
-
-export function createPool({ connectionString = process.env.DATABASE_URL, nodeEnv = process.env.NODE_ENV, PoolClass = Pool } = {}) {
-  if (typeof connectionString !== 'string' || connectionString.length === 0) {
-    throw new DatabaseConfigurationError('DATABASE_URL is required');
-  }
-  let parsed;
-  try {
-    parsed = new URL(connectionString);
-  } catch {
-    throw new DatabaseConfigurationError('DATABASE_URL must be a valid PostgreSQL connection URL');
-  }
-  if (!['postgres:', 'postgresql:'].includes(parsed.protocol)) {
-    throw new DatabaseConfigurationError('DATABASE_URL must use the PostgreSQL protocol');
-  }
-  if (nodeEnv === 'production' && !isLocalDatabase(parsed.hostname)
-    && parsed.searchParams.get('sslmode') !== 'verify-full') {
-    throw new DatabaseConfigurationError('Production DATABASE_URL for a remote database must include sslmode=verify-full');
-  }
+export function createPool({ connectionString = process.env.DATABASE_URL, nodeEnv = process.env.NODE_ENV,
+  accessMode = process.env.LIMITSCOPE_ACCESS_MODE, PoolClass = Pool } = {}) {
+  const { url } = databaseUrl(connectionString, { nodeEnv, accessMode });
+  for (const name of ['statement_timeout', 'query_timeout', 'connectionTimeoutMillis']) url.searchParams.delete(name);
 
   const pool = new PoolClass({
-    connectionString,
-    max: 5,
+    connectionString: url.href,
+    max: accessMode === 'hosted' ? DATABASE_LIMITS.hostedPoolSize : DATABASE_LIMITS.poolSize,
     idleTimeoutMillis: 10_000,
-    connectionTimeoutMillis: 2_000,
-    statement_timeout: 5_000,
-    query_timeout: 6_000,
+    connectionTimeoutMillis: DATABASE_LIMITS.connectSeconds * 1000,
+    statement_timeout: DATABASE_LIMITS.statementMs,
+    query_timeout: DATABASE_LIMITS.querySeconds * 1000,
   });
   pool.on('error', () => {
     // Keep credentials, connection strings, and server details out of logs.

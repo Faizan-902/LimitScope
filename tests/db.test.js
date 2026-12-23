@@ -23,6 +23,13 @@ test('production PostgreSQL connections require certificate-verifying TLS for re
   assert.equal(pool.options.connectionTimeoutMillis, 2_000);
 });
 
+test('hosted direct pg requires verifying TLS even in development and rejects alternate host parameters', () => {
+  const configure = (connectionString) => createPool({ connectionString, nodeEnv: 'development', accessMode: 'hosted' });
+  assert.throws(() => configure('postgresql://app@db.example.test/limitscope'), /sslmode=verify-full/);
+  assert.throws(() => configure('postgresql://app@localhost/limitscope?sslmode=verify-full&host=db.example.test'), /host override/);
+  assert.throws(() => configure('postgresql://app@db.example.test/limitscope?sslmode=verify-full&sslmode=disable'), /sslmode=verify-full/);
+});
+
 test('repository refuses a new row at its local storage cap without deleting existing data', async () => {
   const statements = [];
   const client = {

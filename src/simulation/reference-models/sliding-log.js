@@ -14,6 +14,9 @@ export class ReferenceSlidingLog extends ReferenceLimiter {
 
   decide(timestampMs) {
     const cutoff = timestampMs - this.parameters.windowMs;
+    if (timestampMs > 0 && cutoff >= timestampMs) {
+      throw new RangeError('Window cutoff cannot be represented as an earlier time');
+    }
     while (this.historyStart < this.history.length && this.history[this.historyStart] <= cutoff) {
       this.historyStart += 1;
     }

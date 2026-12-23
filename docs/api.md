@@ -1,6 +1,6 @@
 # Version 1 API
 
-The API runs at `/api/v1`. It accepts JSON only. Analysis and profile routes require an authenticated session; cookie-authenticated writes also require the CSRF token. Analysis records are accessible only to their owner. Responses that create records return a stable UUID and UTC creation timestamp. Every successful computation that is persisted fails with `503 DATABASE_UNAVAILABLE` if its write fails; the API does not return a success response for an unpersisted result.
+The API runs at `/api/v1` and accepts JSON request bodies. Analysis and profile routes require authentication. For a cookie-authenticated write, send the CSRF value from `GET /auth/me` in the `X-CSRF-Token` header. Authenticated users can access only their own analysis and profile records. Creates return a UUID and a UTC creation timestamp. A failed database write returns an error.
 
 ## Limits
 
@@ -11,13 +11,19 @@ The API runs at `/api/v1`. It accepts JSON only. Analysis and profile routes req
 | Inference | 2,000 observations, 100 candidates, 25,000 candidate-request evaluations |
 | Experiment selection | 20 candidates, 20 schedules, 10 requests per schedule, 20,000 candidate-request evaluations |
 | Benchmark history page | 1–100 records, default 20 |
-| All API requests per TCP peer | 120 per minute |
-| Expensive POST operations per TCP peer | 8 per minute |
+| General API requests per client IP | 120 per minute |
+| Expensive POST operations per client IP | 8 per minute |
 | Concurrent expensive operations per process | 2 |
 | Persisted simulations, inference results, experiments | 1,000 rows per table |
 | Persisted benchmark summaries | 250 rows |
 | Per account: simulations, inference results, experiments | 100 rows per table |
 | Per account: benchmark summaries | 25 rows |
+| Global accounts, profiles, and imports | 5,000 accounts, 100 profiles, 500 imports |
+| Global inspection snapshots and client policies | 10,000 snapshots, 1,000 policies |
+| Per account: profiles, imports, snapshots, and policies | 20 profiles, 100 imports, 100 snapshots, 25 policies |
+| Per profile: imports, snapshots, and policies | 50 imports, 30 snapshots, 10 policies |
+
+The shared storage caps are defined by `STORAGE_LIMITS` in `src/db/repositories.js`. The expensive guard covers simulation, inference, experiment and benchmark creation, plus profile import preview, import creation, policy generation, and policy simulation.
 
 Invalid or excessive requests are rejected before invoking the expensive domain operation; inputs are never silently truncated. Simulation uses the Phase 2 trace schema and accepts its documented workload and optional noise fields. Model parameter keys are exact: fixed-window/sliding-log/sliding-counter use `{ "limit": 2, "windowMs": 100 }`; token-bucket uses `{ "capacity": 2, "refillRatePerSecond": 7 }`; leaky-bucket uses `{ "maxQueueSize": 2, "leakRatePerSecond": 7 }`.
 
@@ -27,15 +33,14 @@ Owners can reclaim capacity by deleting their records using `DELETE /simulations
 
 ### `GET /health`
 
-Returns `{ "status": "ok" }`. This is process liveness, not a database readiness check; it exposes no connection information.
+`/health`, `/api/health`, and `/api/v1/health` return `{ "status": "ok" }` when the application is running, even during a database outage. Probes run before the database-backed request limiter.
 
 ### `GET /ready`
 
 Returns `{ "status": "ready" }` only when PostgreSQL responds and all required
 Prisma migrations (`001_create_run_records`, `002_api_observations`,
-`003_auth_and_platform`, `004_analysis_ownership`, `005_session_activity`, `006_lease_ownership`) are finished and not rolled back. Otherwise it returns a
-sanitized `503 DATABASE_UNAVAILABLE` error. Startup performs the same check before
-opening the listener.
+`003_auth_and_platform`, `004_analysis_ownership`, `005_session_activity`, `006_lease_ownership`, `007_schema_alignment`) are finished and not rolled back. Otherwise it returns a
+sanitized HTTP 503. `/ready` and `/api/ready` return `{ "status": "unavailable" }`, while `/api/v1/ready` returns the `DATABASE_UNAVAILABLE` error object. Standalone startup runs the same database check before opening the listener.
 
 ### `POST /simulations`
 
@@ -104,7 +109,7 @@ The response `201` contains an ID, trace fingerprint, and the bounded selector r
 - `POST /auth/signup`: Registers a new user with normalized email, an Argon2id password hash, and a verification token. A duplicate verified account returns `409`. Retrying signup with the same password for an unverified account reissues verification and returns `200 { recovery: true }`, so an interrupted signup is recoverable. If email delivery fails, the account remains and the response is `503 EMAIL_DELIVERY_FAILED`; the user can sign in and request another verification email, or retry signup.
 - `POST /auth/signin`: Authenticates credentials with Argon2id, rotates the session, sets an HttpOnly SameSite cookie, and returns `{ user, csrfToken }`.
 - `POST /auth/signout`: Invalidates the active session in the database and clears the session cookie.
-- `GET /auth/me`: Returns the currently authenticated user identity and verified status.
+- `GET /auth/me`: Returns `200` with `{ authenticated: false, user: null }` for guests. Signed-in sessions receive `authenticated: true`, the user identity and verification state, and `csrfToken`.
 - `POST /auth/verify-email`: Validates a single-use token hash and marks the email verified.
 - `POST /auth/resend-verification`: Issues a new expiring verification token for an unverified account. The response is generic even if delivery fails.
 - `POST /auth/forgot-password`: Generates an expiring reset token for a registered account. The response is generic `200` for known and unknown addresses, including delivery failure, to avoid account enumeration.
@@ -115,39 +120,49 @@ The response `201` contains an ID, trace fingerprint, and the bounded selector r
 
 Verification and reset emails link to
 `<APP_ORIGIN>/?page=auth&mode=verify|reset&token=...`. The dashboard opens the
-matching form and prefills the token. Hosted startup requires an exact HTTPS
-`APP_ORIGIN` and complete SMTP settings; links never fall back to localhost or
-`VERCEL_URL`. SMTP delivery failures are logged generically without recipient,
-token, provider response, or credentials.
+matching form and prefills the token. Hosted startup requires complete SMTP
+settings and an exact HTTPS public origin. Hosted Vercel Preview may use its
+validated `VERCEL_URL` when `APP_ORIGIN` is unset. Production requires explicit
+`APP_ORIGIN`. SMTP error logs omit recipients, tokens, provider responses, and
+credentials.
+
+### Profiles and imported observations
+
+- `POST /api-profiles` registers metadata and returns `201`. It accepts `name` and optional `baseUrl`, `notes`, and `authAck`.
+- `GET /api-profiles` returns the caller's profiles. `GET /api-profiles/:id` includes import summaries and inspection snapshots.
+- `DELETE /api-profiles/:id` returns `200` after deleting the owned profile and associated imports, snapshots, and policies.
+- `POST /api-profiles/:id/import-preview` validates a CSV or JSON request. `POST /api-profiles/:id/imports` validates and saves it. `GET /observation-imports/:id` returns the owned trace and sanitized records.
+- `DELETE /observation-imports/:id` returns `204` with an empty body after deletion. Missing and cross-account records return `404`. [Import format and mapping](api-observations.md)
 
 ### Phase 8 Inspection & Outbound Safety Endpoints
 
-- `POST /api-profiles/:id/inspect`: Performs a one-shot read-only HTTPS request to extract authoritative rate-limit headers (`ratelimit-*`, `retry-after`). Requires operator authorization acknowledgment (`authAck: true`). Enforces SSRF guard and budget limits.
-- `POST /api-profiles/:id/observe`: Performs a bounded controlled observation run (integer `requestCount` from 2 to 25; integer `interArrivalMs` from 2000 to 60000). Requires `authAck: true` on each call. Halts on 429, quota exhaustion, or indeterminate responses. On Vercel, the worst-case request timeouts plus scheduled waits must fit within 240 seconds (`OBSERVATION_SCHEDULE_TOO_LONG`, 422); a delayed run can stop early and save its partial observations before the execution deadline.
+- `POST /api-profiles/:id/inspect`: Performs a one-shot read-only HTTPS request to extract reported rate-limit headers (`ratelimit-*`, `x-ratelimit-*`, `retry-after`). The profile owner must have a verified email and send `authAck: true`. SSRF checks and account, profile, host, and global budgets apply.
+- `POST /api-profiles/:id/observe`: Performs a bounded observation run with an integer `requestCount` from 2 to 25 and an integer `interArrivalMs` from 2000 to 60000. The profile owner must have a verified email and send `authAck: true` on each call. The run halts on 429, quota exhaustion, or indeterminate responses. In hosted mode, the worst-case request timeouts plus scheduled waits must fit within 240 seconds (`OBSERVATION_SCHEDULE_TOO_LONG`, 422). A delayed run can stop early and save partial observations.
 - `GET /api-profiles/:id/inspections`: Returns historical inspection snapshots with extracted limits and duration.
-- `DELETE /observation-imports/:id`: Deletes a saved import owned through the caller's profile; returns 204, or 404 when missing or owned by another account. Deleting an import frees its quota slot.
 
 ### Phase 8 Client Policy Advisor & Policy Simulation
 
 - `POST /api-profiles/:id/policy`: Generates client recommendations. Send `{}` for header-based or generic guidance, or `{"inferenceId":"<uuid>","importId":"<uuid>"}` to use a saved inference. The import must belong to the selected profile and its observable trace must match the inference. Raw `inferenceResult` payloads are no longer accepted; callers must save the import and inference and provide their IDs. Returns JSON, Markdown, and copyable JavaScript.
   When inference has tied-best candidates, the advisor reports the smallest conservative capacity across them, uses the slowest derived pacing interval, and limits suggested concurrency to one. The capacity unit is candidate-dependent; it is not a guarantee about the provider's actual limiter. Generated queue recommendations never exceed 1,000 requests and concurrency never exceeds five. If an inferred interval or cooldown cannot be represented safely by the generated timer arithmetic, policy generation returns 422 instead of saving a malformed policy.
-  The exported JavaScript helper retries only GET/HEAD. It honors a finite `Retry-After` up to one day; a longer or unrepresentable value halts that client instance, returns the current 429, rejects queued requests, and rejects new requests until the caller reviews the provider's rule and creates a new instance. This avoids silently retrying early or waiting forever.
+  The exported JavaScript helper retries only GET and HEAD. The policy sets a maximum retry delay of up to one day, including jitter. If a `Retry-After` value is unrepresentable or requires a longer pause than the configured maximum, the helper returns the current 429, halts the instance, and rejects queued and future requests. A malformed saved policy returns `503 SAVED_POLICY_INVALID` when loaded.
 - `GET /api-profiles/:id/policy`: Retrieves the saved client policy for an API profile.
-- `POST /api-profiles/:id/simulate-policy`: Simulates a virtual workload comparing unpaced bursts against the recommended client pacing policy using a discrete-event virtual clock. Send an object with optional `model`, `parameters`, `policy`, and `workload`; `{}` uses defaults. `workload` accepts only `count` (integer 1–100) and `arrivalPattern` (`burst_then_steady`); the unpaced pattern is fixed. `policy.suggestedIntervalMs.value` must be a positive finite number, and the paced duration cannot exceed 86,400,000 ms. Invalid values return 422.
+- `POST /api-profiles/:id/simulate-policy`: Simulates a virtual workload comparing unpaced bursts against the recommended client pacing policy using a discrete-event virtual clock. Send an object with optional `model`, `parameters`, `policy`, and `workload`; `{}` uses defaults. `workload` accepts only `count` (integer 1–100, default 30) and `arrivalPattern` (`burst_then_steady`); the unpaced pattern is fixed. `policy.suggestedIntervalMs.value` must be a positive finite number, and the paced duration cannot exceed 86,400,000 ms. Invalid values return 422.
 - `POST /api-profiles/compare`: Generates side-by-side comparison of 2 registered API profiles (endpoints, reported limits, observation counts, and recommended policies).
 
 ## Errors
 
-Errors use `{ "error": { "code": "...", "message": "..." } }`. Malformed JSON is `400`, unsupported body encoding or media types are `415`, oversized JSON is `413`, schema or resource-bound violations are `422`, disallowed browser origins are `403`, rate/concurrency limits are `429`, missing records/routes are `404`, database operation failures or stored-row capacity are `503`, and unexpected failures are sanitized `500` responses. Error bodies never contain stack traces or database URLs.
+Errors use `{ "error": { "code": "...", "message": "..." } }`. Malformed JSON and invalid authentication input return `400`. Private routes without a valid session return `401`. Disallowed browser origins and rejected CSRF checks return `403`. Duplicate signup outside the recovery flow returns `409 ACCOUNT_EXISTS`. Missing or inaccessible records return `404`. Unsupported media or encoding returns `415`, oversized bodies return `413`, and invalid schema or computation bounds return `422`. Rate and concurrency limits return `429`. Database or storage capacity failures return `503`. Unexpected failures return a sanitized `500`.
 
 ## Local setup and operating notes
 
 Copy `.env.example` to `.env`, set `DATABASE_URL` and `DIRECT_URL` to a local
-PostgreSQL database, then run `npx prisma migrate deploy` and `npm start`.
+PostgreSQL database, then run `npm ci`, `npx prisma generate`, `npx prisma migrate deploy`, and `npm start`.
 `HOST` defaults to `127.0.0.1`; non-loopback bindings are rejected. `PORT`
-defaults to `3000`. The process uses a maximum 5-connection pool, 2-second
-connection timeout, 5-second statement timeout, 6-second query timeout, 30-second
-request timeout, and graceful pool shutdown. `GET /ready` checks database
+defaults to `3000`. The standalone process uses up to five direct database connections,
+a two-second connection and pool wait timeout, a five-second statement timeout,
+a six-second query timeout, and a 30-second inbound request timeout. Hosted mode
+uses a pool of one and applies the statement timeout through the database role
+when using PgBouncer. `GET /ready` checks database
 readiness and the required migration set; `GET /health` is liveness only. Browser
 origins are restricted to exact loopback origins and CORS is not enabled.
 
@@ -164,8 +179,7 @@ users, sessions, tokens, audit events, and nullable ownership columns.
 ownerless analysis rows are retained but inaccessible through the API; an
 operator must determine provenance before any deliberate reassignment. `005_session_activity`
 tracks session activity for idle expiry without extending existing sessions at migration.
-`006_lease_ownership` adds owner tokens to outbound concurrency leases; old leases expire during upgrade. Apply and
-verify with `npx prisma migrate deploy` and `npx prisma migrate status`.
+`006_lease_ownership` adds owner tokens to outbound concurrency leases and expires old leases during upgrade. `007_schema_alignment` makes account deletion remove owned profiles, snapshots, and policies. It backfills missing snapshot and policy owners only when the parent profile has a known owner and adds retention indexes. Apply with `npx prisma migrate deploy` and verify with `npx prisma migrate status`.
 
 The legacy `schema_migrations` SQL runner is retired and fails with a Prisma
 instruction without touching the database. Repository queries use parameterized

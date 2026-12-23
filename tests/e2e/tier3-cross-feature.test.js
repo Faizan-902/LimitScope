@@ -832,6 +832,7 @@ describe('Tier 3: Cross-Feature Combinations Suite (Pairwise Interactions)', () 
       // 1. Reserve requests up to profilePerHour limit (30 requests total, max 25 per batch)
       const res1 = await reserveOutboundBudget(harness.repository, {
         profileId,
+        userId: profileId,
         host,
         count: 20,
         now,
@@ -841,6 +842,7 @@ describe('Tier 3: Cross-Feature Combinations Suite (Pairwise Interactions)', () 
 
       const res2 = await reserveOutboundBudget(harness.repository, {
         profileId,
+        userId: profileId,
         host,
         count: 10,
         now,
@@ -852,6 +854,7 @@ describe('Tier 3: Cross-Feature Combinations Suite (Pairwise Interactions)', () 
       await assert.rejects(
         reserveOutboundBudget(harness.repository, {
           profileId,
+          userId: profileId,
           host,
           count: 1,
           now,
@@ -869,6 +872,7 @@ describe('Tier 3: Cross-Feature Combinations Suite (Pairwise Interactions)', () 
       await assert.rejects(
         reserveOutboundBudget(harness.repository, {
           profileId: profileId2,
+          userId: profileId2,
           host,
           count: 1,
           now,

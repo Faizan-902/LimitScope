@@ -16,6 +16,71 @@ import { getTestDatabaseUrl, requireTestDatabase } from '../support/test-databas
 const hasTestDatabase = getTestDatabaseUrl() !== null;
 const integration = hasTestDatabase ? test : test.skip;
 
+integration('Prisma and direct pg apply the same statement timeout', async (t) => {
+  const connectionString = requireTestDatabase(t);
+  const pool = createPool({ connectionString });
+  const prisma = getPrismaClient();
+  try {
+    const expected = [{ statement_timeout: '5s' }];
+    assert.deepEqual((await pool.query('SHOW statement_timeout')).rows, expected);
+    assert.deepEqual(await prisma.$queryRaw`SHOW statement_timeout`, expected);
+  } finally {
+    await pool.end();
+  }
+});
+
+integration('concurrent single and batch reservations share the exact same budget cap', async (t) => {
+  const connectionString = requireTestDatabase(t);
+  const pool = createPool({ connectionString });
+  const prisma = getPrismaClient();
+  const repo = createRepositories(prisma);
+  const scopeType = randomUUID();
+  const shared = { scopeType, scopeKey: 'z-shared', windowType: 'minute', windowStart: new Date(), limit: 3 };
+  const other = { ...shared, scopeKey: 'a-other', limit: 100 };
+  try {
+    await repo.checkAndReserveBudget(shared);
+    const outcomes = await Promise.all(Array.from({ length: 18 }, (_, index) => index % 2
+      ? repo.checkAndReserveBudget(shared)
+      : repo.checkAndReserveBudgetBatch(index % 4 === 0 ? [other, shared] : [shared, other])));
+    assert.equal(outcomes.filter(({ allowed }) => allowed).length, 2);
+    assert.equal((await repo.getBudgetStatus(shared)).current, 3);
+    const acceptedBatches = outcomes.filter(({ allowed }, index) => allowed && index % 2 === 0).length;
+    assert.equal((await repo.getBudgetStatus(other)).current, acceptedBatches);
+    const failed = await repo.checkAndReserveBudgetBatch([other, shared]);
+    assert.equal(failed.allowed, false);
+    assert.equal(failed.failedCheck.scopeKey, shared.scopeKey);
+    assert.equal((await repo.getBudgetStatus(other)).current, acceptedBatches);
+  } finally {
+    await pool.query('DELETE FROM request_budgets WHERE scope_type = $1', [scopeType]);
+    await pool.end();
+  }
+});
+
+integration('request budget reservations do not wait behind the former global lock', async (t) => {
+  const connectionString = requireTestDatabase(t);
+  const pool = createPool({ connectionString });
+  const repo = createRepositories(getPrismaClient());
+  const client = await pool.connect();
+  const scopeType = randomUUID();
+  const budget = { scopeType, scopeKey: 'a', windowType: 'minute', windowStart: new Date(), limit: 2 };
+  let pending;
+  let timer;
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock(741927112)');
+    pending = repo.checkAndReserveBudgetBatch([budget, { ...budget, scopeKey: 'b' }]);
+    const timedOut = new Promise((resolve) => { timer = setTimeout(() => resolve(null), 1500); });
+    assert.equal((await Promise.race([pending, timedOut]))?.allowed, true);
+  } finally {
+    clearTimeout(timer);
+    await client.query('ROLLBACK');
+    client.release();
+    await pending;
+    await pool.query('DELETE FROM request_budgets WHERE scope_type = $1', [scopeType]);
+    await pool.end();
+  }
+});
+
 async function grantDocumentedRuntimePrivileges(client, role) {
   await client.query(`GRANT USAGE ON SCHEMA public TO ${role}`);
   for (const [permissions, tables] of [
@@ -205,6 +270,7 @@ integration('documented runtime role supports Prisma repository writes', async (
     await repository.createPasswordResetToken({ id: randomUUID(), tokenHash: resetHash, email, expiresAt: new Date(Date.now() + 60_000) });
     assert.ok(await repository.findPasswordResetTokenByHash(resetHash));
     assert.equal(await repository.resetPasswordWithToken(resetHash, 'new-test-hash'), true);
+    assert.equal((await pool.query("SELECT count(*)::int AS count FROM audit_events WHERE user_id = $1 AND action = 'auth.password.reset'", [userId])).rows[0].count, 1);
     await repository.deletePasswordResetToken(resetHash);
     await repository.deletePasswordResetTokensByEmail(email);
     await repository.createApiProfile({ id: profileId, userId, name: 'Runtime role profile' });
@@ -248,7 +314,7 @@ integration('documented runtime role supports Prisma repository writes', async (
     assert.equal(await repository.deleteApiProfile(profileId, { userId }), true);
   } finally {
     await runtimePrisma?.$disconnect();
-    await pool.query('DELETE FROM audit_events WHERE id = $1', [auditId]);
+    await pool.query('DELETE FROM audit_events WHERE id = $1 OR user_id = $2', [auditId, userId]);
     await pool.query('DELETE FROM api_profiles WHERE id = $1', [profileId]);
     await pool.query('DELETE FROM users WHERE id = $1', [userId]);
     await pool.query('DELETE FROM verification_tokens WHERE email = $1', [email]);
@@ -289,10 +355,14 @@ integration('concurrent account creation respects the global user cap', async (t
     assert.equal(await prisma.user.count({ where: { id: { in: ids } } }), 1);
   } finally {
     await prisma?.$disconnect();
-    await client.query('SET search_path TO public');
-    await client.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
-    client.release();
-    await pool.end();
+    try {
+      await client.query('ROLLBACK');
+      await client.query('SET search_path TO public');
+      await client.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+    } finally {
+      client.release();
+      await pool.end();
+    }
   }
 });
 
@@ -409,6 +479,9 @@ integration('PostgreSQL Prisma-managed schema, repositories, constraints, and ro
     await repositories.createExperiment({ id: ids.experiment, userId, traceHash: 'b'.repeat(64), candidateCount: 1, evaluationCount: 1, result: { schedules: [] } });
     assert.ok(await repositories.getExperiment(ids.experiment, userId));
     await repositories.createBenchmark({ id: ids.benchmark, userId, seed: 1, trialCount: 1, summary: { trialCount: 1 } });
+    const direct = createRepositories(pool);
+    assert.equal((await direct.getBenchmark(ids.benchmark, userId)).seed, 1);
+    assert.equal((await direct.listBenchmarks(5, userId)).find(({ id }) => id === ids.benchmark).seed, 1);
     assert.equal((await repositories.listBenchmarks(1, userId)).length, 1);
     assert.ok(await repositories.getBenchmark(ids.benchmark, userId));
     assert.equal(await repositories.getSimulation(ids.simulation, otherUserId), null);
@@ -475,6 +548,148 @@ integration('ownership migration preserves legacy records and rejects new ownerl
     await client.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
     client.release();
     await pool.end();
+  }
+});
+
+integration('saved policy and inspection caps contain concurrent writes to one account', async (t) => {
+  const connectionString = requireTestDatabase(t);
+  const pool = createPool({ connectionString });
+  const repo = createRepositories(getPrismaClient(), { userResourceLimits: { client_policies: 1, inspection_snapshots: 1 } });
+  const profileLimited = createRepositories(getPrismaClient(), { profileHistoryLimits: { client_policies: 1, inspection_snapshots: 1 } });
+  const owners = [randomUUID(), randomUUID()];
+  const profiles = [randomUUID(), randomUUID(), randomUUID()];
+  const insertPolicy = (profileId, userId) => repo.saveClientPolicy({ profileId, userId, recommendations: {}, exportJson: {}, markdownReport: '' });
+  const insertSnapshot = (profileId, userId) => repo.createInspectionSnapshot({
+    profileId, userId, targetUrl: 'https://api.example.test', httpStatus: 200, durationMs: 1, rateLimitHeaders: {}, rawHeaders: {},
+  });
+  try {
+    for (const id of owners) await repo.createUser({ id, email: `${id}@example.test` });
+    for (const [index, id] of profiles.entries()) await repo.createApiProfile({ id, userId: owners[index === 2 ? 1 : 0], name: 'Test profile' });
+    for (const insert of [insertPolicy, insertSnapshot]) {
+      const outcomes = await Promise.allSettled(profiles.slice(0, 2).map((profile) => insert(profile, owners[0])));
+      assert.equal(outcomes.filter(({ status }) => status === 'fulfilled').length, 1);
+      assert.equal(outcomes.filter(({ reason }) => reason instanceof DatabaseCapacityError).length, 1);
+      await assert.rejects(insert(profiles[2], owners[0]), { name: 'DatabaseOperationError' });
+      assert.equal((await insert(profiles[2], owners[1])).userId, owners[1]);
+    }
+    const [profileId, userId] = [profiles[2], owners[1]];
+    await assert.rejects(profileLimited.saveClientPolicy({ profileId, userId, recommendations: {}, exportJson: {}, markdownReport: '' }), DatabaseCapacityError);
+    await assert.rejects(profileLimited.createInspectionSnapshot({
+      profileId, userId, targetUrl: 'https://api.example.test', httpStatus: 200, durationMs: 1, rateLimitHeaders: {}, rawHeaders: {},
+    }), DatabaseCapacityError);
+  } finally {
+    await pool.query('DELETE FROM users WHERE id IN ($1, $2)', owners);
+    await pool.end();
+  }
+});
+
+integration('storage quota locks isolate independent tables and are shared by both repository adapters', async (t) => {
+  const connectionString = requireTestDatabase(t);
+  const pool = createPool({ connectionString });
+  const repo = createRepositories(getPrismaClient());
+  const direct = createRepositories(pool);
+  const client = await pool.connect();
+  const userId = randomUUID();
+  const profileId = randomUUID();
+  const prismaProfileId = randomUUID();
+  const simulationId = randomUUID();
+  let pending = [];
+  let timer;
+  try {
+    await repo.createUser({ id: userId, email: `${userId}@example.test` });
+    await client.query('BEGIN');
+    await client.query("SELECT pg_advisory_xact_lock(741927111, hashtext('api_profiles'))");
+    await client.query('SELECT pg_advisory_xact_lock(741927111)');
+    pending = [direct.createApiProfile({ id: profileId, userId, name: 'Queued direct profile' }),
+      repo.createApiProfile({ id: prismaProfileId, userId, name: 'Queued Prisma profile' })];
+    const timedOut = new Promise((resolve) => { timer = setTimeout(() => resolve(null), 1500); });
+    const simulation = await Promise.race([repo.createSimulation({
+      id: simulationId, userId, model: 'fixed-window', parameters: { limit: 1, windowMs: 100 }, trace: { observations: [] },
+    }), timedOut]);
+    assert.equal(simulation?.id, simulationId);
+    assert.equal(await repo.getApiProfile(profileId, { userId }), null);
+    assert.equal(await repo.getApiProfile(prismaProfileId, { userId }), null);
+  } finally {
+    clearTimeout(timer);
+    await client.query('ROLLBACK');
+    client.release();
+    try {
+      if (pending.length) assert.deepEqual((await Promise.all(pending)).map(({ id }) => id), [profileId, prismaProfileId]);
+    } finally {
+      await pool.query('DELETE FROM users WHERE id = $1', [userId]);
+      await pool.end();
+    }
+  }
+});
+
+integration('profile deletion is owner scoped and repeatable across concurrent calls', async (t) => {
+  const connectionString = requireTestDatabase(t);
+  const pool = createPool({ connectionString });
+  const repo = createRepositories(getPrismaClient());
+  const owner = randomUUID();
+  const id = randomUUID();
+  try {
+    await repo.createUser({ id: owner, email: `${owner}@example.test` });
+    await repo.createApiProfile({ id, userId: owner, name: 'Test profile' });
+    for (const store of [repo, createRepositories(pool)]) {
+      await assert.rejects(store.getApiProfile(id, { userId: '' }), { name: 'DatabaseOperationError' });
+      await assert.rejects(store.listApiProfiles({ userId: null }), { name: 'DatabaseOperationError' });
+      await assert.rejects(store.deleteApiProfile(id, { userId: '' }), { name: 'DatabaseOperationError' });
+    }
+    assert.equal(await repo.deleteApiProfile(id, { userId: randomUUID() }), false);
+    const outcomes = await Promise.all([repo.deleteApiProfile(id, { userId: owner }), repo.deleteApiProfile(id, { userId: owner })]);
+    assert.deepEqual(outcomes.sort(), [false, true]);
+  } finally {
+    await pool.query('DELETE FROM users WHERE id = $1', [owner]);
+    await pool.end();
+  }
+});
+
+integration('schema upgrade backfills known owners and cascades deletions without discarding legacy rows', async (t) => {
+  const connectionString = requireTestDatabase(t);
+  const admin = createPool({ connectionString });
+  const databaseName = `alignment_test_${randomUUID().replaceAll('-', '')}`;
+  const url = new URL(connectionString);
+  url.pathname = `/${databaseName}`;
+  let pool;
+  let created = false;
+  try {
+    await admin.query(`CREATE DATABASE ${databaseName}`);
+    created = true;
+    pool = createPool({ connectionString: url.href });
+    const migrate = async (name) => pool.query(await readFile(new URL(`../../prisma/migrations/${name}/migration.sql`, import.meta.url), 'utf8'));
+    for (const name of REQUIRED_PRISMA_MIGRATIONS.slice(0, -1)) await migrate(name);
+    const owner = randomUUID();
+    const profile = randomUUID();
+    const legacy = randomUUID();
+    await pool.query('INSERT INTO users (id, email) VALUES ($1, $2)', [owner, 'owner@example.test']);
+    await pool.query("INSERT INTO api_profiles (id, name, user_id) VALUES ($1, 'Owned profile', $2), ($3, 'Legacy profile', NULL)", [profile, owner, legacy]);
+    const fixtures = [
+      ['inspection_snapshots', "INSERT INTO inspection_snapshots (profile_id, user_id, target_url, http_status, duration_ms, ratelimit_headers, raw_headers) VALUES ($1, $2, 'https://api.example.test', 200, 1, '{}', '{}') RETURNING id"],
+      ['client_policies', "INSERT INTO client_policies (profile_id, user_id, recommendations, export_json, markdown_report) VALUES ($1, $2, '{}', '{}', '') RETURNING id"],
+    ];
+    const records = [];
+    for (const [table, sql] of fixtures) {
+      for (const [profileId, userId, removed] of [[profile, null, true], [legacy, owner, true], [legacy, null, false]]) {
+        const { rows: [{ id }] } = await pool.query(sql, [profileId, userId]);
+        records.push({ table, id, removed });
+      }
+    }
+    await pool.query("INSERT INTO audit_events (user_id, action, details) VALUES ($1, 'fixture', '{}')", [owner]);
+    await migrate('007_schema_alignment');
+    for (const { table, id, removed } of records) {
+      assert.equal((await pool.query(`SELECT user_id FROM ${table} WHERE id = $1`, [id])).rows[0].user_id, removed ? owner : null);
+    }
+    await pool.query('DELETE FROM users WHERE id = $1', [owner]);
+    assert.deepEqual((await pool.query('SELECT id FROM api_profiles')).rows, [{ id: legacy }]);
+    for (const { table, id, removed } of records) {
+      assert.equal((await pool.query(`SELECT id FROM ${table} WHERE id = $1`, [id])).rowCount, removed ? 0 : 1);
+    }
+    assert.deepEqual((await pool.query('SELECT user_id FROM audit_events')).rows, [{ user_id: null }]);
+  } finally {
+    await pool?.end();
+    if (created) await admin.query(`DROP DATABASE ${databaseName}`);
+    await admin.end();
   }
 });
 

@@ -1,4 +1,5 @@
-import { useMemo, useState } from 'react';
+import { useState } from 'react';
+import { DeleteAnalysisButton } from '../components/DeleteAnalysisButton.jsx';
 import { api } from '../api/client.js';
 import { MODELS, MODEL_KEYS, formatNumber } from '../data/models.js';
 import { Notice, PageHeader, SectionHeading } from '../components/Notice.jsx';
@@ -12,7 +13,11 @@ const WORKLOADS = [
   ['random', 'Seeded random', 'Sorted request times repeat with the same seed.'],
 ];
 
-export default function SimulationPage({ user, onShowAuth, latestSimulation, onSimulationComplete, onUseTrace }) {
+function parseDraft(value) {
+  return String(value).trim() === '' ? NaN : Number(value);
+}
+
+export default function SimulationPage({ user, onShowAuth, latestSimulation, onSimulationComplete, onUseTrace, onDelete }) {
   const [model, setModel] = useState('fixed-window');
   const [parameters, setParameters] = useState({ ...MODELS['fixed-window'].defaults });
   const [workloadType, setWorkloadType] = useState('sequential');
@@ -29,11 +34,6 @@ export default function SimulationPage({ user, onShowAuth, latestSimulation, onS
 
   const trace = latestSimulation?.trace;
   const chosenDescription = MODELS[model].description;
-  const boundaryPeriod = useMemo(() => {
-    if (model === 'token-bucket') return 1000 / Number(parameters.refillRatePerSecond);
-    if (model === 'leaky-bucket') return 1000 / Number(parameters.leakRatePerSecond);
-    return Number(parameters.windowMs);
-  }, [model, parameters]);
 
   function chooseModel(next) {
     setModel(next);
@@ -42,51 +42,58 @@ export default function SimulationPage({ user, onShowAuth, latestSimulation, onS
   }
 
   function updateParameter(key, value) {
-    setParameters((current) => ({ ...current, [key]: Number(value) }));
+    setParameters((current) => ({ ...current, [key]: value }));
     setValidation('');
   }
 
-  function validate() {
-    if (!Number.isInteger(Number(requestCount)) || Number(requestCount) < 0 || Number(requestCount) > 2000) return 'Request count must be from 0 through 2,000.';
-    if (!Number.isFinite(Number(durationMs)) || Number(durationMs) < 0 || Number(durationMs) > 86_400_000) return 'Duration must be from 0 through 86,400,000 ms.';
+  function validate({ parameters, requestCount, durationMs, intervalMs, seed, noiseSeed, noiseRate }) {
+    if (!Number.isSafeInteger(requestCount) || requestCount < 0 || requestCount > 2000) return 'Request count must be from 0 through 2,000.';
+    if (!Number.isFinite(durationMs) || durationMs < 0 || durationMs > 86_400_000) return 'Duration must be from 0 through 86,400,000 ms.';
     for (const field of MODELS[model].parameters) {
-      const value = Number(parameters[field.key]);
+      const value = parameters[field.key];
       if (!Number.isFinite(value) || value < field.min || (field.integer && !Number.isSafeInteger(value))) return `${field.label} must be a valid ${field.integer ? 'positive whole number' : 'positive number'}.`;
     }
-    if (workloadType === 'sequential' && (!Number.isFinite(Number(intervalMs)) || Number(intervalMs) < 0)) return 'Inter-arrival time must be a non-negative number.';
-    if (workloadType === 'sequential' && (Number(requestCount) > 0) && ((Number(requestCount) - 1) * Number(intervalMs) > Number(durationMs))) return 'The sequential intervals exceed the simulation duration.';
-    if (workloadType === 'boundary') {
-      const countBoundaries = Math.ceil(Number(requestCount) / 3);
-      if (countBoundaries * boundaryPeriod + Math.min(1, boundaryPeriod / 4) > Number(durationMs)) return 'Increase the duration to fit all boundary-near requests.';
+    if (workloadType === 'sequential' && (!Number.isFinite(intervalMs) || intervalMs < 0)) return 'Inter-arrival time must be a non-negative number.';
+    if (workloadType === 'sequential' && requestCount > 0 && (requestCount - 1) * intervalMs > durationMs) return 'The sequential intervals exceed the simulation duration.';
+    if (workloadType === 'boundary' && requestCount > 0) {
+      const boundaryPeriod = parameters.windowMs ?? (1000 / (parameters.refillRatePerSecond ?? parameters.leakRatePerSecond));
+      const countBoundaries = Math.ceil(requestCount / 3);
+      if (countBoundaries * boundaryPeriod + Math.min(1, boundaryPeriod / 4) > durationMs) return 'Increase the duration to fit all boundary-near requests.';
     }
-    if (workloadType === 'random' && (!Number.isInteger(Number(seed)) || Number(seed) < 0 || Number(seed) > 0xffff_ffff)) return 'Seeded random workloads need a seed from 0 through 4,294,967,295.';
-    if (noiseEnabled && (!Number.isInteger(Number(noiseSeed)) || Number(noiseSeed) < 0 || Number(noiseSeed) > 0xffff_ffff)) return 'Noise needs a seed from 0 through 4,294,967,295.';
-    if (noiseEnabled && (!Number.isFinite(Number(noiseRate)) || Number(noiseRate) < 0 || Number(noiseRate) > 25)) return 'Noise rate must be from 0 through 25 percent.';
+    if (workloadType === 'random' && (!Number.isSafeInteger(seed) || seed < 0 || seed > 0xffff_ffff)) return 'Seeded random workloads need a seed from 0 through 4,294,967,295.';
+    if (noiseEnabled && (!Number.isSafeInteger(noiseSeed) || noiseSeed < 0 || noiseSeed > 0xffff_ffff)) return 'Noise needs a seed from 0 through 4,294,967,295.';
+    if (noiseEnabled && (!Number.isFinite(noiseRate) || noiseRate < 0 || noiseRate > 25)) return 'Noise rate must be from 0 through 25 percent.';
     return '';
   }
 
   async function run(event) {
     event.preventDefault();
     if (!user?.id) { onShowAuth?.(); return; }
-    const message = validate();
+    const input = {
+      parameters: Object.fromEntries(Object.entries(parameters).map(([key, value]) => [key, parseDraft(value)])),
+      requestCount: parseDraft(requestCount),
+      durationMs: parseDraft(durationMs),
+      intervalMs: parseDraft(intervalMs),
+      seed: parseDraft(seed),
+      noiseRate: parseDraft(noiseRate),
+      noiseSeed: parseDraft(noiseSeed),
+    };
+    const message = validate(input);
     setValidation(message);
     setError('');
     if (message || loading) return;
     setLoading(true);
     try {
-      const workload = workloadType === 'sequential'
-        ? { type: workloadType, interArrivalMs: Number(intervalMs) }
-        : workloadType === 'boundary'
-          ? { type: workloadType }
-          : { type: workloadType };
+      const workload = { type: workloadType };
+      if (workloadType === 'sequential') workload.interArrivalMs = input.intervalMs;
       const body = {
         model,
-        parameters,
-        requestCount: Number(requestCount),
-        durationMs: Number(durationMs),
+        parameters: input.parameters,
+        requestCount: input.requestCount,
+        durationMs: input.durationMs,
         workload,
-        ...(seed !== '' ? { seed: Number(seed) } : {}),
-        ...(noiseEnabled ? { noise: { enabled: true, rate: Number(noiseRate) / 100, seed: Number(noiseSeed) } } : {}),
+        ...(workloadType === 'random' ? { seed: input.seed } : {}),
+        ...(noiseEnabled ? { noise: { enabled: true, rate: input.noiseRate / 100, seed: input.noiseSeed } } : {}),
       };
       const result = await api.createSimulation(body);
       onSimulationComplete(result);
@@ -161,6 +168,7 @@ export default function SimulationPage({ user, onShowAuth, latestSimulation, onS
             <section className="panel result-placeholder"><SectionHeading title="Trace output" detail="Your observations will appear here." /><div className="placeholder-lines" aria-hidden="true"><span /><span /><span /><span /></div><p>Each request is evaluated at a virtual timestamp. No external system is contacted.</p></section>
           )}
           {latestSimulation && <div className="success-banner"><span aria-hidden="true">✓</span><div><strong>Trace generated and saved</strong><code>{latestSimulation.id}</code></div></div>}
+          {latestSimulation?.id && onDelete && <DeleteAnalysisButton key={latestSimulation.id} resource="simulations" recordId={latestSimulation.id} label="simulation" onDeleted={onDelete} />}
           {latestSimulation && <p className="parameter-caption">Simulated with {MODELS[latestSimulation.configuration.model]?.label} · {Object.entries(latestSimulation.configuration.parameters).map(([key, value]) => `${key}: ${formatNumber(value)}`).join(' · ')}</p>}
         </div>
       </div>

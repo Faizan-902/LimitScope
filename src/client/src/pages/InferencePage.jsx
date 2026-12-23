@@ -1,4 +1,5 @@
 import { useCallback, useMemo, useState } from 'react';
+import { DeleteAnalysisButton } from '../components/DeleteAnalysisButton.jsx';
 import { api } from '../api/client.js';
 import { MODELS, buildObservableTrace, formatNumber, formatPercent } from '../data/models.js';
 import { EmptyState, Notice, PageHeader, SectionHeading } from '../components/Notice.jsx';
@@ -52,7 +53,7 @@ function AmbiguityReport({ result }) {
   );
 }
 
-export default function InferencePage({ user, onShowAuth, latestTrace, latestTraceLabel, latestTraceSource, latestInference, onInferenceComplete, onNavigateToPolicy }) {
+export default function InferencePage({ user, onShowAuth, latestTrace, latestTraceLabel, latestTraceSource, latestInference, onInferenceComplete, onNavigateToPolicy, onDelete }) {
   const [trace, setTrace] = useState(latestTrace ?? null);
   const [gridDraft, setGridDraft] = useState(null);
   const [gridError, setGridError] = useState('');
@@ -125,6 +126,7 @@ export default function InferencePage({ user, onShowAuth, latestTrace, latestTra
             </div>
           </div>
           <p>Every tied-best candidate has the same mismatch count. Ordering in the table is for readability and does not indicate which one is the real limiter.</p>
+          {latestInference.id && onDelete && <DeleteAnalysisButton key={latestInference.id} resource="inference" recordId={latestInference.id} label="inference" onDeleted={onDelete} />}
         </section>
         <AmbiguityReport result={latestInference.result} />
         <section className="panel"><SectionHeading title="Candidate ranking" detail={`${latestInference.result.candidateCount} candidates · ${latestInference.result.candidateRequestEvaluations} candidate-request evaluations`} /><CandidateTable result={latestInference.result} /></section>

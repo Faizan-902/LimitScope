@@ -44,6 +44,15 @@ test('hosted runtime config requires an exact HTTPS APP_ORIGIN and complete SMTP
   assert.throws(() => hosted({ EMAIL_FROM: '' }), /EMAIL_FROM is required/);
 });
 
+test('runtime rejects origins outside its access mode and multiline email senders', () => {
+  for (const appOrigin of ['https://localhost.', 'https://127.0.0.2', 'https://[::1]', 'https://[::ffff:7f00:1]']) {
+    assert.throws(() => hosted({ APP_ORIGIN: appOrigin }), /Hosted APP_ORIGIN must not use a loopback/);
+  }
+  assert.throws(() => readRuntimeConfig({ LIMITSCOPE_ACCESS_MODE: 'local-only', APP_ORIGIN: 'https://app.example.test' }), /Local APP_ORIGIN must use a loopback/);
+  assert.throws(() => hosted({ EMAIL_FROM: 'sender@example.test\r\n' }), /EMAIL_FROM.*line breaks/);
+  assert.equal(readRuntimeConfig({ LIMITSCOPE_ACCESS_MODE: 'local-only', APP_ORIGIN: 'http://[::1]:5173' }).appOrigin, 'http://[::1]:5173');
+});
+
 test('local runtime config keeps the development email fallback but rejects partial SMTP settings', () => {
   const local = readRuntimeConfig({ NODE_ENV: 'test', HOST: '127.0.0.1' });
   assert.equal(local.email, null);

@@ -30,7 +30,7 @@ const PAGE_META = {
   auth: ['Authentication', 'Sign In / Sign Up'],
 };
 
-export function Layout({ page, onNavigate, connection, user, onShowAuth, onSignOut, children }) {
+export function Layout({ page, onNavigate, connection, user, onShowAuth, children }) {
   const previousPage = useRef(page);
   useEffect(() => {
     if (previousPage.current === page) return;
@@ -94,7 +94,7 @@ export function Layout({ page, onNavigate, connection, user, onShowAuth, onSignO
       </header>
 
       <div className="app-main">
-        <header className="topbar">
+        <div className="topbar">
           <div className="breadcrumbs">
             <span className="crumb-context">{group}</span>
             <span aria-hidden="true">/</span>
@@ -102,7 +102,7 @@ export function Layout({ page, onNavigate, connection, user, onShowAuth, onSignO
           </div>
 
           <span className="workspace-mode">Observable evidence / finite search</span>
-        </header>
+        </div>
         <main id="main-content" className="workspace-content" tabIndex={-1}>
           {children}
         </main>

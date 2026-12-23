@@ -39,28 +39,20 @@ export function getCsrfCookieNames(options = {}) {
 }
 
 export function getCookieOptions({ nodeEnv = process.env.NODE_ENV ?? 'development', maxAge = ABSOLUTE_EXPIRY_MS } = {}) {
-  const isSecure = nodeEnv === 'production' || process.env.LIMITSCOPE_ACCESS_MODE === 'hosted';
-  // The local HTTP escape hatch is never honoured in hosted mode: cookies must
-  // stay Secure there even if COOKIE_INSECURE_DEV is set by mistake.
-  const allowInsecure = process.env.COOKIE_INSECURE_DEV === 'true' && process.env.LIMITSCOPE_ACCESS_MODE !== 'hosted';
+  const accessMode = process.env.LIMITSCOPE_ACCESS_MODE;
   return {
     httpOnly: true,
     sameSite: 'lax',
-    secure: isSecure && !allowInsecure,
+    secure: accessMode === 'hosted' || (nodeEnv === 'production' && accessMode !== 'local-only'),
     path: '/',
     maxAge,
   };
 }
 
-export function getCsrfCookieOptions({ nodeEnv = process.env.NODE_ENV ?? 'development', maxAge = ABSOLUTE_EXPIRY_MS } = {}) {
-  const isSecure = nodeEnv === 'production' || process.env.LIMITSCOPE_ACCESS_MODE === 'hosted';
-  const allowInsecure = process.env.COOKIE_INSECURE_DEV === 'true' && process.env.LIMITSCOPE_ACCESS_MODE !== 'hosted';
+export function getCsrfCookieOptions(options) {
   return {
+    ...getCookieOptions(options),
     httpOnly: false, // readable by JS for header submission
-    sameSite: 'lax',
-    secure: isSecure && !allowInsecure,
-    path: '/',
-    maxAge,
   };
 }
 
@@ -88,10 +80,15 @@ export async function createNewSession(repository, { userId, ipAddress, userAgen
   return { plaintextToken, expiresAt };
 }
 
+export function readStringCookie(request, name) {
+  const value = request?.cookies?.[name];
+  return typeof value === 'string' && value.length > 0 ? value : null;
+}
+
 export function extractSessionTokenDetails(request) {
   // 1. From the single cookie name valid for this access mode
   for (const name of getSessionCookieNames()) {
-    const value = request?.cookies?.[name];
+    const value = readStringCookie(request, name);
     if (value) return { token: value, cookieName: name };
   }
   // 2. From Authorization header: Bearer <token>
@@ -109,7 +106,7 @@ export function extractSessionToken(request) {
 
 export function readCsrfToken(request) {
   for (const name of getCsrfCookieNames()) {
-    const token = request?.cookies?.[name];
+    const token = readStringCookie(request, name);
     if (token) return { token, cookieName: name };
   }
   return null;

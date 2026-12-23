@@ -30,6 +30,7 @@ test('Vercel configuration: vercel.json is present, valid JSON, and specifies co
   const config = JSON.parse(raw);
 
   assert.equal(config.version, 2);
+  assert.deepEqual(config.crons, [{ path: '/api/internal/retention', schedule: '0 3 * * *' }]);
   assert.equal(config.outputDirectory, 'dist/client');
   assert.ok(config.buildCommand.includes('prisma generate'), 'Build command must generate Prisma Client');
   assert.ok(config.buildCommand.includes('npm run build'), 'Build command must build Vite frontend');
@@ -163,23 +164,17 @@ test('Hosted mode configuration: enforces HTTPS origins, validates APP_ORIGIN, a
   }), /APP_ORIGIN is required in hosted mode/);
 });
 
-test('Neon PostgreSQL SSL validation: accepts sslmode=require and sslmode=verify-full', () => {
-  // Remote host with sslmode=require (Standard Neon pooler URL)
-  const neonPoolerUrl = 'postgresql://user:pass@ep-xyz-pooler.us-east-2.aws.neon.tech/limitscope?sslmode=require';
-  const client1 = getPrismaClient({ connectionString: neonPoolerUrl, nodeEnv: 'production' });
-  assert.ok(client1, 'Must accept sslmode=require for Neon');
-
-  // Remote host with sslmode=verify-full
-  const neonVerifyFull = 'postgresql://user:pass@ep-xyz.us-east-2.aws.neon.tech/limitscope?sslmode=verify-full';
-  const client2 = getPrismaClient({ connectionString: neonVerifyFull, nodeEnv: 'production' });
-  assert.ok(client2, 'Must accept sslmode=verify-full');
-
-  // Remote host missing sslmode in production must throw
-  const insecureRemote = 'postgresql://user:pass@ep-xyz.us-east-2.aws.neon.tech/limitscope';
-  assert.throws(
-    () => getPrismaClient({ connectionString: insecureRemote, nodeEnv: 'production' }),
-    /Production PostgreSQL connections to remote hosts must specify sslmode=require or sslmode=verify-full/
-  );
+test('Prisma requires certificate verification and PgBouncer compatibility for hosted Neon', () => {
+  const remote = 'postgresql://user:pass@ep-xyz.us-east-2.aws.neon.tech/limitscope';
+  const pooled = remote.replace('ep-xyz.', 'ep-xyz-pooler.');
+  const configure = (connectionString, options = {}) => getPrismaClient({ connectionString, nodeEnv: 'production', ...options });
+  assert.throws(() => configure(remote), /sslmode=verify-full/);
+  assert.throws(() => configure(`${remote}?sslmode=require`), /sslmode=verify-full/);
+  assert.throws(() => configure(remote, { nodeEnv: 'development', accessMode: 'hosted' }), /sslmode=verify-full/);
+  assert.throws(() => configure(`${pooled}?sslmode=verify-full`), /pgbouncer=true/);
+  assert.ok(configure(`${pooled}?sslmode=verify-full&pgbouncer=true`));
+  assert.ok(configure(`${remote}?sslmode=verify-full`));
+  assert.ok(configure('postgresql://user:pass@[::1]:5432/limitscope'));
 });
 
 test('Durable distributed concurrency lease: acquires and releases across instances', async (t) => {
@@ -191,13 +186,16 @@ test('Durable distributed concurrency lease: acquires and releases across instan
 
   try {
     // 1. Acquire lease
-    const firstAcquire = await repo.acquireConcurrencyLease({ leaseKey, ttlMs: 5000 });
+    const now = 1_000_000;
+    const firstAcquire = await repo.acquireConcurrencyLease({ leaseKey, ttlMs: 5000, now });
+    const initial = await prisma.requestBudget.findFirst({ where: { scopeKey: leaseKey } });
+    assert.equal(initial.updatedAt.getTime(), now);
     assert.equal(firstAcquire.allowed, true);
     assert.equal(firstAcquire.durable, true);
     assert.ok(firstAcquire.ownerToken);
 
     // 2. Second concurrent acquire while active must be rejected
-    const secondAcquire = await repo.acquireConcurrencyLease({ leaseKey, ttlMs: 5000 });
+    const secondAcquire = await repo.acquireConcurrencyLease({ leaseKey, ttlMs: 5000, now: now + 1 });
     assert.equal(secondAcquire.allowed, false);
     assert.ok(secondAcquire.remainingTtlMs > 0);
 
@@ -254,8 +252,8 @@ test('Durable shared auth rate limiting: one fixed window across instances, and 
 
   try {
     // Two stores model two serverless instances; both must observe one counter.
-    const firstInstance = createSharedRateLimitStore({ repository, now: () => nowMs, pruneIntervalMs: Number.MAX_SAFE_INTEGER });
-    const secondInstance = createSharedRateLimitStore({ repository, now: () => nowMs, pruneIntervalMs: Number.MAX_SAFE_INTEGER });
+    const firstInstance = createSharedRateLimitStore({ repository, now: () => nowMs });
+    const secondInstance = createSharedRateLimitStore({ repository, now: () => nowMs });
 
     const results = [];
     for (let i = 0; i < 3; i += 1) {

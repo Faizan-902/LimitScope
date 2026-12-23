@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { DatabaseCapacityError, DatabaseOperationError } from './errors.js';
+import { DatabaseAccountConflictError, DatabaseCapacityError, DatabaseOperationError } from './errors.js';
 import { REQUIRED_PRISMA_MIGRATIONS, assertRequiredMigrations, requiredMigrationsClause } from './readiness.js';
 import { withTransaction } from './transaction.js';
 
@@ -22,16 +22,29 @@ export const USER_ANALYSIS_LIMITS = Object.freeze({
   benchmark_summaries: 25,
 });
 
-export const USER_RESOURCE_LIMITS = Object.freeze({ api_profiles: 20, api_observation_imports: 100 });
+export const USER_RESOURCE_LIMITS = Object.freeze({
+  api_profiles: 20,
+  api_observation_imports: 100,
+  inspection_snapshots: 100,
+  client_policies: 25,
+});
+export const PROFILE_HISTORY_LIMITS = Object.freeze({ inspection_snapshots: 30, client_policies: 10 });
 export const PROFILE_IMPORT_LIMIT = 50;
 
 async function safely(operation) {
   try {
     return await operation();
   } catch (error) {
-    if (error instanceof DatabaseCapacityError) throw error;
+    if (error instanceof DatabaseCapacityError || error instanceof DatabaseAccountConflictError) throw error;
     throw new DatabaseOperationError(error?.message ?? 'Database operation failed');
   }
+}
+
+async function lockAuthUser(tx, email) {
+  const rows = await tx.$queryRaw`
+    SELECT id, password_hash, email_verified FROM users WHERE email = ${email} FOR UPDATE
+  `;
+  return rows[0] ?? null;
 }
 
 // Helper to determine if the given db parameter is a PrismaClient instance
@@ -43,10 +56,64 @@ function requireOwnerId(userId) {
   if (typeof userId !== 'string' || !userId) throw new DatabaseOperationError('Analysis owner is required');
 }
 
+class BudgetReservationDenied extends Error {
+  constructor(result) {
+    super('Request budget exhausted');
+    this.result = result;
+  }
+}
+
+function budgetKey({ scopeType, scopeKey, windowType, windowStart }) {
+  return JSON.stringify([scopeType, scopeKey, windowType, windowStart.toISOString()]);
+}
+
+async function reserveBudgetRow(db, check, increment) {
+  const { scopeType, scopeKey, windowType, windowStart, limit } = check;
+  const maxInt = 2_147_483_647;
+  if (!Number.isInteger(increment) || increment < 1 || increment > maxInt
+    || !Number.isInteger(limit) || limit < 0 || limit > maxInt) {
+    throw new RangeError('Request budget increment and limit must fit a PostgreSQL integer');
+  }
+  if (increment <= limit) {
+    // The conflict update locks this row and checks the current count under
+    // that lock. Comparing against limit minus increment avoids int overflow.
+    const [reserved] = await db.$queryRaw`
+      INSERT INTO request_budgets (scope_type, scope_key, window_type, window_start, request_count, updated_at)
+      VALUES (${scopeType}, ${scopeKey}, ${windowType}, ${windowStart}, ${increment}::integer, now())
+      ON CONFLICT (scope_type, scope_key, window_type, window_start)
+      DO UPDATE SET request_count = request_budgets.request_count + EXCLUDED.request_count, updated_at = now()
+      WHERE request_budgets.request_count <= ${limit - increment}::integer
+      RETURNING request_count
+    `;
+    if (reserved) return { allowed: true, current: reserved.request_count };
+  }
+
+  const existing = await db.requestBudget.findUnique({
+    where: { scopeType_scopeKey_windowType_windowStart: { scopeType, scopeKey, windowType, windowStart } },
+    select: { requestCount: true },
+  });
+  return { allowed: false, current: existing?.requestCount ?? 0 };
+}
+
+// Prisma and direct PostgreSQL writers for a table must hold the same lock.
+function lockStorageTable(tx, table) {
+  return tx.$executeRaw`SELECT pg_advisory_xact_lock(741927111, hashtext(${table}::text))`;
+}
+
+async function assertOwnedHistoryCapacity(tx, model, { userId, profileId, globalLimit, userLimit, profileLimit }) {
+  const profile = await tx.apiProfile.findFirst({ where: { id: profileId, userId }, select: { id: true } });
+  if (!profile) throw new DatabaseOperationError();
+  if (await model.count() >= globalLimit
+    || await model.count({ where: { userId } }) >= userLimit
+    || await model.count({ where: { profileId } }) >= profileLimit) {
+    throw new DatabaseCapacityError();
+  }
+}
+
 async function createBoundedDirectPg(pool, table, storageLimits, statement, values, { userId, userLimit, profileId, profileLimit, profileOwnerLimit } = {}) {
   try {
     return await withTransaction(pool, async (client) => {
-      await client.query('SELECT pg_advisory_xact_lock($1)', [741_927_111]);
+      await client.query('SELECT pg_advisory_xact_lock(741927111, hashtext($1::text))', [table]);
       const count = await client.query(`SELECT count(*)::bigint AS count FROM ${table}`);
       if (count.rows[0].count >= storageLimits[table]) throw new DatabaseCapacityError();
       if (userId) {
@@ -73,10 +140,16 @@ async function createBoundedDirectPg(pool, table, storageLimits, statement, valu
   }
 }
 
-export function createRepositories(dbOrPool, { storageLimits = STORAGE_LIMITS, userAnalysisLimits = USER_ANALYSIS_LIMITS, userResourceLimits = USER_RESOURCE_LIMITS, profileImportLimit = PROFILE_IMPORT_LIMIT } = {}) {
+export function createRepositories(dbOrPool, { storageLimits = STORAGE_LIMITS, userAnalysisLimits = USER_ANALYSIS_LIMITS, userResourceLimits = USER_RESOURCE_LIMITS, profileImportLimit = PROFILE_IMPORT_LIMIT, profileHistoryLimits = PROFILE_HISTORY_LIMITS } = {}) {
   const limits = { ...STORAGE_LIMITS, ...storageLimits };
   const userLimits = { ...USER_ANALYSIS_LIMITS, ...userAnalysisLimits };
   const resourceLimits = { ...USER_RESOURCE_LIMITS, ...userResourceLimits };
+  const historyLimits = { ...PROFILE_HISTORY_LIMITS, ...profileHistoryLimits };
+  for (const table of Object.keys(profileHistoryLimits)) {
+    if (!Object.hasOwn(PROFILE_HISTORY_LIMITS, table) || !Number.isSafeInteger(historyLimits[table]) || historyLimits[table] < 1) {
+      throw new TypeError('Every per-profile history cap must be a positive safe integer');
+    }
+  }
   for (const key of Object.keys(userAnalysisLimits)) {
     if (!Object.hasOwn(USER_ANALYSIS_LIMITS, key) || !Number.isSafeInteger(userLimits[key]) || userLimits[key] < 1) {
       throw new TypeError('Every per-user analysis cap must be a positive safe integer');
@@ -107,7 +180,7 @@ export function createRepositories(dbOrPool, { storageLimits = STORAGE_LIMITS, u
       return safely(async () => {
         if (prisma) {
           return await prisma.$transaction(async (tx) => {
-            await tx.$executeRaw`SELECT pg_advisory_xact_lock(741927111)`;
+            await lockStorageTable(tx, 'simulation_runs');
             const count = await tx.simulationRun.count();
             if (count >= limits.simulation_runs) throw new DatabaseCapacityError();
             if (await tx.simulationRun.count({ where: { userId } }) >= userLimits.simulation_runs) throw new DatabaseCapacityError();
@@ -149,7 +222,7 @@ export function createRepositories(dbOrPool, { storageLimits = STORAGE_LIMITS, u
       return safely(async () => {
         if (prisma) {
           return await prisma.$transaction(async (tx) => {
-            await tx.$executeRaw`SELECT pg_advisory_xact_lock(741927111)`;
+            await lockStorageTable(tx, 'inference_runs');
             const count = await tx.inferenceRun.count();
             if (count >= limits.inference_runs) throw new DatabaseCapacityError();
             if (await tx.inferenceRun.count({ where: { userId } }) >= userLimits.inference_runs) throw new DatabaseCapacityError();
@@ -198,7 +271,7 @@ export function createRepositories(dbOrPool, { storageLimits = STORAGE_LIMITS, u
       return safely(async () => {
         if (prisma) {
           return await prisma.$transaction(async (tx) => {
-            await tx.$executeRaw`SELECT pg_advisory_xact_lock(741927111)`;
+            await lockStorageTable(tx, 'experiment_results');
             const count = await tx.experimentResult.count();
             if (count >= limits.experiment_results) throw new DatabaseCapacityError();
             if (await tx.experimentResult.count({ where: { userId } }) >= userLimits.experiment_results) throw new DatabaseCapacityError();
@@ -247,7 +320,7 @@ export function createRepositories(dbOrPool, { storageLimits = STORAGE_LIMITS, u
       return safely(async () => {
         if (prisma) {
           return await prisma.$transaction(async (tx) => {
-            await tx.$executeRaw`SELECT pg_advisory_xact_lock(741927111)`;
+            await lockStorageTable(tx, 'benchmark_summaries');
             const count = await tx.benchmarkSummary.count();
             if (count >= limits.benchmark_summaries) throw new DatabaseCapacityError();
             if (await tx.benchmarkSummary.count({ where: { userId } }) >= userLimits.benchmark_summaries) throw new DatabaseCapacityError();
@@ -290,7 +363,7 @@ export function createRepositories(dbOrPool, { storageLimits = STORAGE_LIMITS, u
            FROM benchmark_summaries WHERE user_id = $2 ORDER BY created_at DESC, id DESC LIMIT $1`,
           [limit, userId],
         );
-        return result.rows;
+        return result.rows.map((row) => ({ ...row, seed: Number(row.seed) }));
       });
     },
 
@@ -311,7 +384,8 @@ export function createRepositories(dbOrPool, { storageLimits = STORAGE_LIMITS, u
           'SELECT id, seed, trial_count, summary, created_at FROM benchmark_summaries WHERE id = $1 AND user_id = $2',
           [id, userId],
         );
-        return result.rows[0] ?? null;
+        const row = result.rows[0];
+        return row ? { ...row, seed: Number(row.seed) } : null;
       });
     },
 
@@ -337,7 +411,7 @@ export function createRepositories(dbOrPool, { storageLimits = STORAGE_LIMITS, u
       return safely(async () => {
         if (prisma) {
           return await prisma.$transaction(async (tx) => {
-            await tx.$executeRaw`SELECT pg_advisory_xact_lock(741927111)`;
+            await lockStorageTable(tx, 'api_profiles');
             const count = await tx.apiProfile.count();
             if (count >= limits.api_profiles) throw new DatabaseCapacityError();
             if (userId && await tx.apiProfile.count({ where: { userId } }) >= resourceLimits.api_profiles) throw new DatabaseCapacityError();
@@ -371,9 +445,10 @@ export function createRepositories(dbOrPool, { storageLimits = STORAGE_LIMITS, u
     },
 
     async listApiProfiles({ userId } = {}) {
+      if (userId !== undefined) requireOwnerId(userId);
       return safely(async () => {
         if (prisma) {
-          const where = userId ? { userId } : {};
+          const where = userId !== undefined ? { userId } : {};
           const rows = await prisma.apiProfile.findMany({
             where,
             take: 100,
@@ -389,7 +464,7 @@ export function createRepositories(dbOrPool, { storageLimits = STORAGE_LIMITS, u
             created_at: r.createdAt,
           }));
         }
-        const result = userId
+        const result = userId !== undefined
           ? await pool.query('SELECT id, user_id AS "userId", name, base_url, notes, auth_ack, created_at FROM api_profiles WHERE user_id = $1 ORDER BY created_at DESC, id DESC LIMIT 100', [userId])
           : await pool.query('SELECT id, user_id AS "userId", name, base_url, notes, auth_ack, created_at FROM api_profiles ORDER BY created_at DESC, id DESC LIMIT 100');
         return result.rows;
@@ -397,10 +472,11 @@ export function createRepositories(dbOrPool, { storageLimits = STORAGE_LIMITS, u
     },
 
     async getApiProfile(id, { userId } = {}) {
+      if (userId !== undefined) requireOwnerId(userId);
       return safely(async () => {
         if (prisma) {
           const where = { id };
-          if (userId) where.userId = userId;
+          if (userId !== undefined) where.userId = userId;
           const row = await prisma.apiProfile.findFirst({ where });
           return row ? {
             id: row.id,
@@ -412,7 +488,7 @@ export function createRepositories(dbOrPool, { storageLimits = STORAGE_LIMITS, u
             created_at: row.createdAt,
           } : null;
         }
-        const result = userId
+        const result = userId !== undefined
           ? await pool.query('SELECT id, user_id AS "userId", name, base_url, notes, auth_ack, created_at FROM api_profiles WHERE id = $1 AND user_id = $2', [id, userId])
           : await pool.query('SELECT id, user_id AS "userId", name, base_url, notes, auth_ack, created_at FROM api_profiles WHERE id = $1', [id]);
         return result.rows[0] ?? null;
@@ -420,16 +496,15 @@ export function createRepositories(dbOrPool, { storageLimits = STORAGE_LIMITS, u
     },
 
     async deleteApiProfile(id, { userId } = {}) {
+      if (userId !== undefined) requireOwnerId(userId);
       return safely(async () => {
         if (prisma) {
           const where = { id };
-          if (userId) where.userId = userId;
-          const existing = await prisma.apiProfile.findFirst({ where });
-          if (!existing) return false;
-          await prisma.apiProfile.delete({ where: { id } });
-          return true;
+          if (userId !== undefined) where.userId = userId;
+          const result = await prisma.apiProfile.deleteMany({ where });
+          return result.count === 1;
         }
-        const res = userId
+        const res = userId !== undefined
           ? await pool.query('DELETE FROM api_profiles WHERE id = $1 AND user_id = $2', [id, userId])
           : await pool.query('DELETE FROM api_profiles WHERE id = $1', [id]);
         return (res.rowCount ?? 0) > 0;
@@ -441,7 +516,7 @@ export function createRepositories(dbOrPool, { storageLimits = STORAGE_LIMITS, u
       return safely(async () => {
         if (prisma) {
           return await prisma.$transaction(async (tx) => {
-            await tx.$executeRaw`SELECT pg_advisory_xact_lock(741927111)`;
+            await lockStorageTable(tx, 'api_observation_imports');
             const count = await tx.apiObservationImport.count();
             if (count >= limits.api_observation_imports) throw new DatabaseCapacityError();
             if (await tx.apiObservationImport.count({ where: { profileId } }) >= profileImportLimit) throw new DatabaseCapacityError();
@@ -524,19 +599,26 @@ export function createRepositories(dbOrPool, { storageLimits = STORAGE_LIMITS, u
     async createUser({ id, email, passwordHash, emailVerified = false }) {
       return safely(async () => {
         if (!prisma) throw new DatabaseOperationError('Prisma client required for user operations');
-        return await prisma.$transaction(async (tx) => {
-          await tx.$executeRaw`SELECT pg_advisory_xact_lock(741927111)`;
-          if (await tx.user.count() >= limits.users) throw new DatabaseCapacityError();
-          return tx.user.create({
-            data: {
-              id,
-              email: email.toLowerCase().trim(),
-              passwordHash,
-              emailVerified,
-              emailVerifiedAt: emailVerified ? new Date() : null,
-            },
+        const normalized = email.toLowerCase().trim();
+        try {
+          return await prisma.$transaction(async (tx) => {
+            await lockStorageTable(tx, 'users');
+            if (await tx.user.findUnique({ where: { email: normalized }, select: { id: true } })) throw new DatabaseAccountConflictError();
+            if (await tx.user.count() >= limits.users) throw new DatabaseCapacityError();
+            return tx.user.create({
+              data: {
+                id,
+                email: normalized,
+                passwordHash,
+                emailVerified,
+                emailVerifiedAt: emailVerified ? new Date() : null,
+              },
+            });
           });
-        });
+        } catch (error) {
+          if (error?.code === 'P2002' || error?.code === '23505') throw new DatabaseAccountConflictError();
+          throw error;
+        }
       });
     },
 
@@ -593,6 +675,34 @@ export function createRepositories(dbOrPool, { storageLimits = STORAGE_LIMITS, u
         return await prisma.account.findUnique({
           where: { provider_providerAccountId: { provider, providerAccountId } },
           include: { user: true },
+        });
+      });
+    },
+
+    async resolveGoogleIdentity({ provider, providerAccountId, email }) {
+      return safely(async () => {
+        if (!prisma) throw new DatabaseOperationError('Prisma client required for account operations');
+        const lookup = {
+          where: { provider_providerAccountId: { provider, providerAccountId } },
+          include: { user: true },
+        };
+        const existing = await prisma.account.findUnique(lookup);
+        if (existing) return { user: existing.user, accountCreated: false, accountLinked: false };
+
+        return prisma.$transaction(async (tx) => {
+          await lockStorageTable(tx, 'users');
+          const concurrent = await tx.account.findUnique(lookup);
+          if (concurrent) return { user: concurrent.user, accountCreated: false, accountLinked: false };
+          const normalized = email.toLowerCase().trim();
+          let user = await tx.user.findUnique({ where: { email: normalized } });
+          const accountCreated = !user;
+          if (user && !user.emailVerified) return null;
+          if (!user) {
+            if (await tx.user.count() >= limits.users) throw new DatabaseCapacityError();
+            user = await tx.user.create({ data: { email: normalized, emailVerified: true, emailVerifiedAt: new Date() } });
+          }
+          await tx.account.create({ data: { userId: user.id, provider, providerAccountId } });
+          return { user, accountCreated, accountLinked: !accountCreated };
         });
       });
     },
@@ -673,6 +783,43 @@ export function createRepositories(dbOrPool, { storageLimits = STORAGE_LIMITS, u
     },
 
     // --- Tokens ---
+    async replaceAuthToken(kind, { tokenHash, email, expiresAt, expectedPasswordHash }) {
+      return safely(async () => {
+        if (!prisma) throw new DatabaseOperationError('Prisma client required for token operations');
+        if (kind !== 'verification' && kind !== 'passwordReset') throw new DatabaseOperationError();
+        const normalized = email.toLowerCase().trim();
+        return prisma.$transaction(async (tx) => {
+          const user = await lockAuthUser(tx, normalized);
+          if (!user || (kind === 'verification' && user.email_verified)
+            || (expectedPasswordHash !== undefined && user.password_hash !== expectedPasswordHash)) return false;
+          const tokens = kind === 'verification' ? tx.verificationToken : tx.passwordResetToken;
+          await tokens.deleteMany({ where: { email: normalized } });
+          await tokens.create({ data: { tokenHash, email: normalized, expiresAt } });
+          return true;
+        });
+      });
+    },
+
+    async verifyEmailWithToken(tokenHash) {
+      return safely(async () => {
+        if (!prisma) throw new DatabaseOperationError('Prisma client required for token operations');
+        return prisma.$transaction(async (tx) => {
+          const record = await tx.verificationToken.findUnique({ where: { tokenHash } });
+          if (!record) return null;
+          const user = await lockAuthUser(tx, record.email);
+          if (!user) return null;
+          const now = new Date();
+          const consumed = await tx.verificationToken.deleteMany({ where: { tokenHash, expiresAt: { gt: now } } });
+          if (consumed.count !== 1) return null;
+          await tx.user.updateMany({
+            where: { id: user.id, emailVerified: false },
+            data: { emailVerified: true, emailVerifiedAt: now },
+          });
+          await tx.verificationToken.deleteMany({ where: { email: record.email } });
+          return user.id;
+        });
+      });
+    },
     async createVerificationToken({ id, tokenHash, email, expiresAt }) {
       return safely(async () => {
         if (!prisma) throw new DatabaseOperationError('Prisma client required for token operations');
@@ -727,20 +874,22 @@ export function createRepositories(dbOrPool, { storageLimits = STORAGE_LIMITS, u
       });
     },
 
-    async resetPasswordWithToken(tokenHash, passwordHash) {
+    async resetPasswordWithToken(tokenHash, passwordHash, { ipAddress = null } = {}) {
       return safely(async () => {
         if (!prisma) throw new DatabaseOperationError('Prisma client required for token operations');
         return prisma.$transaction(async (tx) => {
           const record = await tx.passwordResetToken.findUnique({ where: { tokenHash } });
           if (!record) return false;
-          const user = await tx.user.findUnique({ where: { email: record.email } });
+          const user = await lockAuthUser(tx, record.email);
           if (!user) return false;
           const consumed = await tx.passwordResetToken.deleteMany({
             where: { tokenHash, expiresAt: { gt: new Date() } },
           });
           if (consumed.count !== 1) return false;
           await tx.user.update({ where: { id: user.id }, data: { passwordHash } });
+          await tx.passwordResetToken.deleteMany({ where: { email: record.email } });
           await tx.session.updateMany({ where: { userId: user.id }, data: { revokedAt: new Date() } });
+          await tx.auditEvent.createMany({ data: [{ action: 'auth.password.reset', userId: user.id, ipAddress, details: {} }] });
           return true;
         });
       });
@@ -776,17 +925,23 @@ export function createRepositories(dbOrPool, { storageLimits = STORAGE_LIMITS, u
       rawHeaders,
       extractedLimits,
     }) {
+      requireOwnerId(userId);
       return safely(async () => {
         if (!prisma) throw new DatabaseOperationError('Prisma client required for inspection snapshot operations');
         return await prisma.$transaction(async (tx) => {
-          await tx.$executeRaw`SELECT pg_advisory_xact_lock(741927111)`;
-          const count = await tx.inspectionSnapshot.count();
-          if (count >= limits.inspection_snapshots) throw new DatabaseCapacityError();
+          await lockStorageTable(tx, 'inspection_snapshots');
+          await assertOwnedHistoryCapacity(tx, tx.inspectionSnapshot, {
+            userId,
+            profileId,
+            globalLimit: limits.inspection_snapshots,
+            userLimit: resourceLimits.inspection_snapshots,
+            profileLimit: historyLimits.inspection_snapshots,
+          });
           return await tx.inspectionSnapshot.create({
             data: {
               id,
               profileId,
-              userId: userId ?? null,
+              userId,
               targetUrl,
               httpStatus,
               durationMs,
@@ -821,114 +976,43 @@ export function createRepositories(dbOrPool, { storageLimits = STORAGE_LIMITS, u
     async checkAndReserveBudget({ scopeType, scopeKey, windowType, windowStart, limit, increment = 1 }) {
       return safely(async () => {
         if (!prisma) throw new DatabaseOperationError('Prisma client required for budget operations');
-        return await prisma.$transaction(async (tx) => {
-          const existing = await tx.requestBudget.findUnique({
-            where: {
-              scopeType_scopeKey_windowType_windowStart: {
-                scopeType,
-                scopeKey,
-                windowType,
-                windowStart,
-              },
-            },
-          });
-          const currentCount = existing ? existing.requestCount : 0;
-          if (currentCount + increment > limit) {
-            return {
-              allowed: false,
-              current: currentCount,
-              remaining: Math.max(0, limit - currentCount),
-              limit,
-            };
-          }
-          const record = await tx.requestBudget.upsert({
-            where: {
-              scopeType_scopeKey_windowType_windowStart: {
-                scopeType,
-                scopeKey,
-                windowType,
-                windowStart,
-              },
-            },
-            create: {
-              scopeType,
-              scopeKey,
-              windowType,
-              windowStart,
-              requestCount: increment,
-            },
-            update: {
-              requestCount: { increment },
-            },
-          });
-          return {
-            allowed: true,
-            current: record.requestCount,
-            remaining: Math.max(0, limit - record.requestCount),
-            limit,
-          };
-        });
+        const result = await reserveBudgetRow(prisma, { scopeType, scopeKey, windowType, windowStart, limit }, increment);
+        return { ...result, remaining: Math.max(0, limit - result.current), limit };
       });
     },
 
     async checkAndReserveBudgetBatch(checks, increment = 1) {
       return safely(async () => {
         if (!prisma) throw new DatabaseOperationError('Prisma client required for budget operations');
-        return await prisma.$transaction(async (tx) => {
-          // 1. Transactional advisory lock for budget reservation serialization
-          await tx.$executeRaw`SELECT pg_advisory_xact_lock(741927112)`;
+        if (!Array.isArray(checks) || checks.length === 0) throw new TypeError('Budget checks must be a nonempty array');
+        const keyedChecks = new Map(checks.map((check) => [budgetKey(check), check]));
+        if (keyedChecks.size !== checks.length) throw new TypeError('Budget checks must identify distinct windows');
 
-          // 2. Read all existing budget rows and check bounds
-          let firstCurrent = 0;
-          for (const [index, check] of checks.entries()) {
-            const existing = await tx.requestBudget.findUnique({
-              where: {
-                scopeType_scopeKey_windowType_windowStart: {
-                  scopeType: check.scopeType,
-                  scopeKey: check.scopeKey,
-                  windowType: check.windowType,
-                  windowStart: check.windowStart,
-                },
-              },
-            });
-            const currentCount = existing ? existing.requestCount : 0;
-            if (index === 0) firstCurrent = currentCount;
-            if (currentCount + increment > check.limit) {
-              return {
-                allowed: false,
-                failedCheck: check,
-                current: currentCount,
-                limit: check.limit,
-              };
+        const reserve = async (db, check) => {
+          const result = await reserveBudgetRow(db, check, increment);
+          if (!result.allowed) {
+            throw new BudgetReservationDenied({ ...result, failedCheck: check, limit: check.limit });
+          }
+          return result;
+        };
+
+        try {
+          if (checks.length === 1) return await reserve(prisma, checks[0]);
+          return await prisma.$transaction(async (tx) => {
+            let firstCurrent;
+            // All batches acquire their PostgreSQL row locks in the same order.
+            // Throwing on a rejected scope rolls back every earlier reservation.
+            for (const key of [...keyedChecks.keys()].sort()) {
+              const check = keyedChecks.get(key);
+              const result = await reserve(tx, check);
+              if (check === checks[0]) firstCurrent = result.current;
             }
-          }
-
-          // 3. All checks passed: atomically upsert all checks in the same transaction
-          for (const check of checks) {
-            await tx.requestBudget.upsert({
-              where: {
-                scopeType_scopeKey_windowType_windowStart: {
-                  scopeType: check.scopeType,
-                  scopeKey: check.scopeKey,
-                  windowType: check.windowType,
-                  windowStart: check.windowStart,
-                },
-              },
-              create: {
-                scopeType: check.scopeType,
-                scopeKey: check.scopeKey,
-                windowType: check.windowType,
-                windowStart: check.windowStart,
-                requestCount: increment,
-              },
-              update: {
-                requestCount: { increment },
-              },
-            });
-          }
-
-          return { allowed: true, current: firstCurrent + increment };
-        });
+            return { allowed: true, current: firstCurrent };
+          });
+        } catch (error) {
+          if (error instanceof BudgetReservationDenied) return error.result;
+          throw error;
+        }
       });
     },
 
@@ -1014,6 +1098,7 @@ export function createRepositories(dbOrPool, { storageLimits = STORAGE_LIMITS, u
               windowStart,
               requestCount: 1,
               ownerToken,
+              updatedAt: new Date(now),
             },
             update: {
               requestCount: 1,
@@ -1051,17 +1136,23 @@ export function createRepositories(dbOrPool, { storageLimits = STORAGE_LIMITS, u
 
     // --- Client Policies ---
     async saveClientPolicy({ id, profileId, userId, recommendations, exportJson, markdownReport }) {
+      requireOwnerId(userId);
       return safely(async () => {
         if (!prisma) throw new DatabaseOperationError('Prisma client required for policy operations');
         return await prisma.$transaction(async (tx) => {
-          await tx.$executeRaw`SELECT pg_advisory_xact_lock(741927111)`;
-          const count = await tx.clientPolicy.count();
-          if (count >= limits.client_policies) throw new DatabaseCapacityError();
+          await lockStorageTable(tx, 'client_policies');
+          await assertOwnedHistoryCapacity(tx, tx.clientPolicy, {
+            userId,
+            profileId,
+            globalLimit: limits.client_policies,
+            userLimit: resourceLimits.client_policies,
+            profileLimit: historyLimits.client_policies,
+          });
           return await tx.clientPolicy.create({
             data: {
               id,
               profileId,
-              userId: userId ?? null,
+              userId,
               recommendations,
               exportJson,
               markdownReport,
@@ -1082,9 +1173,10 @@ export function createRepositories(dbOrPool, { storageLimits = STORAGE_LIMITS, u
     },
 
     async listClientPolicies(userId) {
+      if (userId !== undefined) requireOwnerId(userId);
       return safely(async () => {
         if (!prisma) throw new DatabaseOperationError('Prisma client required for policy operations');
-        const where = userId ? { userId } : {};
+        const where = userId !== undefined ? { userId } : {};
         return await prisma.clientPolicy.findMany({
           where,
           take: 100,

@@ -16,6 +16,9 @@ export function validatePassword(password) {
   if (password.length > 128) {
     throw new RangeError('Password cannot exceed 128 characters');
   }
+  if (password.includes('\0')) {
+    throw new RangeError('Password cannot contain a NUL character');
+  }
   if (password.trim().length === 0) {
     throw new RangeError('Password cannot be only whitespace');
   }

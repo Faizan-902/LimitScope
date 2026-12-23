@@ -17,6 +17,16 @@ test('CI proves a fresh PostgreSQL database can deploy every Prisma migration', 
   assert.match(ci, /limitscope_ci_fresh/);
   assert.match(ci, /CREATE DATABASE limitscope_ci_fresh/);
   assert.match(ci, /DIRECT_URL=.*limitscope_ci_fresh/);
+  assert.match(ci, /npx prisma migrate diff[\s\S]*--from-url '[^']*limitscope_ci_fresh'[\s\S]*--to-schema-datamodel prisma\/schema\.prisma --exit-code/);
+});
+
+test('CI generates Prisma explicitly and rejects skipped backend and integration tests', () => {
+  const npmrc = readFileSync('.npmrc', 'utf8');
+  assert.match(npmrc, /^ignore-scripts=true$/m);
+  assert.match(ci, /npm ci\n\s+- run: npx prisma generate/);
+  assert.match(ci, /npm test \| tee (\S+)\n\s+grep -qx '# skipped 0' \1/);
+  assert.match(ci, /npm run test:integration \| tee (\S+)\n\s+grep -qx '# skipped 0' \1/);
+  assert.match(ci, /- run: npm run test:e2e/);
 });
 
 test('backup and restore clients come from the PostgreSQL service image, not the runner', () => {

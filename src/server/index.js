@@ -22,9 +22,9 @@ export function loadProjectEnvFile(envFile = PROJECT_ENV_FILE) {
   }
 }
 
-export async function startServer(environment = process.env) {
+export async function startServer(environment = process.env, { emailService } = {}) {
   const config = readRuntimeConfig(environment);
-  const prisma = getPrismaClient({ connectionString: environment.DATABASE_URL, nodeEnv: config.nodeEnv });
+  const prisma = getPrismaClient({ connectionString: environment.DATABASE_URL, nodeEnv: config.nodeEnv, accessMode: config.accessMode });
   const repository = createRepositories(prisma);
   try {
     await repository.checkReady();
@@ -32,16 +32,22 @@ export async function startServer(environment = process.env) {
     await prisma.$disconnect().catch(() => {});
     throw new Error('PostgreSQL is unavailable or migrations have not been applied');
   }
+  const pendingAuthEmails = new Set();
+  function scheduleAuthEmail(task) {
+    pendingAuthEmails.add(task);
+    const remove = () => pendingAuthEmails.delete(task);
+    void task.then(remove, remove);
+  }
   const app = createApp({
     repository,
     allowedOrigins: config.allowedOrigins,
     frontendOrigin: config.frontendOrigin,
     publicOrigin: config.publicOrigin,
     emailConfig: config.email,
+    emailService,
+    scheduleAuthEmail,
     serveClient: config.serveClient,
-    // Hosted deployments sit behind a proxy; trust exactly one hop so that
-    // forwarded client addresses are used for rate limiting and session records.
-    trustProxy: config.accessMode === 'hosted',
+    trustProxy: config.trustProxy,
     accessMode: config.accessMode,
   });
   const server = createServer(app);
@@ -58,24 +64,37 @@ export async function startServer(environment = process.env) {
   });
   process.stdout.write(`LimitScope listening in ${config.nodeEnv} ${config.accessMode} mode on ${config.host}:${server.address().port}\n`);
 
-  let shuttingDown = false;
-  async function shutdown(signal) {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    process.stdout.write(`Received ${signal}; shutting down\n`);
-    const forcedExit = setTimeout(() => process.exit(1), 10_000);
-    forcedExit.unref();
-    server.close(async (error) => {
+  let shutdownPromise;
+  function shutdown(signal) {
+    shutdownPromise ??= (async () => {
+      process.stdout.write(`Received ${signal}; shutting down\n`);
+      const forcedExit = setTimeout(() => process.exit(1), 10_000);
+      forcedExit.unref();
+      let exitCode = 0;
       try {
-        await prisma.$disconnect().catch(() => {});
-        process.exitCode = error ? 1 : 0;
+        await new Promise((resolve, reject) => {
+          server.close((error) => error ? reject(error) : resolve());
+          server.closeIdleConnections?.();
+        });
+      } catch {
+        process.stderr.write('HTTP server shutdown failed\n');
+        exitCode = 1;
+      }
+      try {
+        // After the listener drains, no request can register another job.
+        await Promise.allSettled(pendingAuthEmails);
+        await prisma.$disconnect();
       } catch {
         process.stderr.write('Database pool shutdown failed\n');
-        process.exitCode = 1;
+        exitCode = 1;
       } finally {
+        process.off('SIGINT', onInterrupt);
+        process.off('SIGTERM', onTerminate);
         clearTimeout(forcedExit);
+        process.exitCode = exitCode;
       }
-    });
+    })();
+    return shutdownPromise;
   }
   const onInterrupt = () => void shutdown('SIGINT');
   const onTerminate = () => void shutdown('SIGTERM');
