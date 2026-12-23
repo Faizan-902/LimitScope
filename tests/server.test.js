@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
-import { createServer } from 'node:http';
+import { createServer, request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -340,12 +340,18 @@ test('a closed observation HTTP response releases its in-progress lease acquisit
   };
   repository.releaseConcurrencyLease = async (lease) => { released.resolve(lease); };
   await withApi({ repository, logEvent: (event) => { if (event.status === 499) closed.resolve(); } }, async (base) => {
-    const request = globalThis.fetch(`${base}/api-profiles/${profileId}/observe`, {
-      method: 'POST', signal: controller.signal,
+    // A dedicated socket makes disconnect observable without fetch pool reconnections.
+    const request = httpRequest(`${base}/api-profiles/${profileId}/observe`, {
+      method: 'POST', agent: false, signal: controller.signal,
       headers: { authorization: 'Bearer mock-token', 'content-type': 'application/json' },
-      body: JSON.stringify({ authAck: true }),
     });
-    const cancelled = assert.rejects(request, { name: 'AbortError' });
+    const cancelled = new Promise((resolve, reject) => {
+      request.once('error', (error) => {
+        if (error.name === 'AbortError') resolve();
+        else reject(error);
+      });
+    });
+    request.end(JSON.stringify({ authAck: true }));
     try {
       await acquiring.promise;
       controller.abort();
