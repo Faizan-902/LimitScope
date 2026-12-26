@@ -20,8 +20,11 @@ These are enforced in the simulation and API code where possible, not a claim th
 ## API and process enforcement
 
 The Express API accepts only five known limiter models, strict JSON request
-shapes, and finite caller-supplied search spaces. It sets a 256 KiB JSON body
-limit, caps generated traces at 2,000 requests per API call, inference at 100
+shapes, and finite caller-supplied search spaces. The general budget runs before parsing. Readiness aliases share a separate
+per-process limit of 30 requests per minute per client IP. Liveness stays independent.
+The default JSON body limit is 256 KiB. Authenticated import preview and save
+allow a [larger encoded envelope](api-observations.md#limits-and-routes) after
+the computation guard while retaining the 256 KiB file cap. The API caps generated traces at 2,000 requests per API call, inference at 100
 candidates/2,000 observations/25,000 candidate-request evaluations, and
 experiment selection at 20 candidates/20 schedules/10 requests per schedule/20,000
 evaluations. The benchmark endpoint accepts only an empty JSON body and calls the

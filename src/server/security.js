@@ -53,6 +53,7 @@ export function resolveClientIp(request) {
 }
 
 export function createRequestGuards({
+  readiness = { maxRequests: 30, windowMs: 60_000 },
   general = { maxRequests: 120, windowMs: 60_000 },
   expensive = { maxRequests: 8, windowMs: 60_000 },
   maxConcurrentExpensive = 2,
@@ -60,10 +61,12 @@ export function createRequestGuards({
   now = Date.now,
   rateLimitStore = null,
 } = {}) {
-  if (![general.maxRequests, general.windowMs, expensive.maxRequests, expensive.windowMs, maxConcurrentExpensive, maxTrackedClients]
+  if (![readiness.maxRequests, readiness.windowMs, general.maxRequests, general.windowMs, expensive.maxRequests, expensive.windowMs, maxConcurrentExpensive, maxTrackedClients]
     .every((value) => Number.isSafeInteger(value) && value > 0)) {
     throw new TypeError('Request guard limits must be positive safe integers');
   }
+  // Probes must not depend on a database write to check database availability.
+  const readinessLimit = createFixedWindowLimiter({ ...readiness, maxClients: maxTrackedClients, now });
   const generalLimit = createFixedWindowLimiter({ ...general, maxClients: maxTrackedClients, now });
   const expensiveLimit = createFixedWindowLimiter({ ...expensive, maxClients: maxTrackedClients, now });
   let activeExpensive = 0;
@@ -86,6 +89,11 @@ export function createRequestGuards({
     response.status(429).json({ error: { code: 'RATE_LIMITED', message: `Request limit exceeded for ${label}; retry after the indicated delay` } });
     return true;
   }
+
+  const readinessMiddleware = (request, response, next) => {
+    const result = readinessLimit(resolveClientIp(request));
+    if (!applyRateLimit(response, { ...result, limit: readiness.maxRequests }, 'readiness probes')) next();
+  };
 
   const generalMiddleware = async (request, response, next) => {
     try {
@@ -119,7 +127,7 @@ export function createRequestGuards({
     } catch (error) { next(error); }
   };
 
-  return Object.freeze({ generalMiddleware, expensiveMiddleware });
+  return Object.freeze({ generalMiddleware, expensiveMiddleware, readinessMiddleware });
 }
 
 export function createOriginGuard(allowedOrigins) {

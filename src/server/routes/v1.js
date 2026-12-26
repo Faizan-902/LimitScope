@@ -1,3 +1,4 @@
+import { safeEvidenceText } from '../evidence.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { Router } from 'express';
 import { generateTrace, inferTrace, selectExperiment, runBenchmarks } from '../../simulation/index.js';
@@ -147,7 +148,9 @@ export function createV1Router({ repository, benchmarkRunner = runBenchmarks, au
       try { parsed = new URL(baseUrl); } catch { throw new RequestValidationError('baseUrl must be an absolute HTTP or HTTPS URL'); }
       if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password || parsed.search || parsed.hash) throw new RequestValidationError('baseUrl must not contain credentials, query parameters, or fragments');
     }
-    if (notes && /\b(?:Bearer\s+[A-Za-z0-9._~+/-]+=*|(?:authorization|cookie|set-cookie|api[_-]?key|access[_-]?token)\s*[:=]\s*\S+)/i.test(notes)) throw new RequestValidationError('notes must not contain credentials or secret values');
+    if (notes && !safeEvidenceText(notes, 2000, { multiline: true })) {
+      throw new RequestValidationError('notes must not contain credentials, secret values or control characters');
+    }
     const profile = await requireRepository(repository).createApiProfile({
       id: randomUUID(),
       userId: request.user.id,
@@ -285,7 +288,7 @@ export function createV1Router({ repository, benchmarkRunner = runBenchmarks, au
       }
       inferenceResult = inference.result;
     }
-    const snapshots = repository.listInspectionSnapshots ? await repository.listInspectionSnapshots(id) : [];
+    const snapshots = repository.listInspectionSnapshots ? await repository.listInspectionSnapshots(id, { limit: 1 }) : [];
     const latestSnapshot = snapshots[0] ?? null;
     const policy = validateApiOperation(() => generateClientPolicy({
       profile,
@@ -350,11 +353,11 @@ export function createV1Router({ repository, benchmarkRunner = runBenchmarks, au
     if (profileA.userId !== request.user.id || profileB.userId !== request.user.id) {
       throw new ResourceNotFoundError('One or both profiles not found');
     }
-    const [importsA, importsB, snapshotsA, snapshotsB, policyA, policyB] = await Promise.all([
-      repo.listObservationImports(profileIdA),
-      repo.listObservationImports(profileIdB),
-      repo.listInspectionSnapshots ? repo.listInspectionSnapshots(profileIdA) : Promise.resolve([]),
-      repo.listInspectionSnapshots ? repo.listInspectionSnapshots(profileIdB) : Promise.resolve([]),
+    const [importCountA, importCountB, snapshotsA, snapshotsB, policyA, policyB] = await Promise.all([
+      repo.countObservationImports(profileIdA),
+      repo.countObservationImports(profileIdB),
+      repo.listInspectionSnapshots ? repo.listInspectionSnapshots(profileIdA, { limit: 1 }) : Promise.resolve([]),
+      repo.listInspectionSnapshots ? repo.listInspectionSnapshots(profileIdB, { limit: 1 }) : Promise.resolve([]),
       repo.getClientPolicy ? repo.getClientPolicy(profileIdA) : Promise.resolve(null),
       repo.getClientPolicy ? repo.getClientPolicy(profileIdB) : Promise.resolve(null),
     ]);
@@ -362,13 +365,13 @@ export function createV1Router({ repository, benchmarkRunner = runBenchmarks, au
       profileA: {
         profile: profileA,
         latestSnapshot: snapshotsA[0] ?? null,
-        importCount: importsA.length,
+        importCount: importCountA,
         policy: policyA ?? null,
       },
       profileB: {
         profile: profileB,
         latestSnapshot: snapshotsB[0] ?? null,
-        importCount: importsB.length,
+        importCount: importCountB,
         policy: policyB ?? null,
       },
     });

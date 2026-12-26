@@ -35,3 +35,15 @@ test('backup and restore clients come from the PostgreSQL service image, not the
   assert.match(ci, /--exit-on-error --no-owner/);
   assert.match(ci, /SELECT count\(\*\) FROM users WHERE email = 'recovery-marker@example\.test'/);
 });
+
+test('CI pins actions and fetch-blob uses the native DOMException adapter', async () => {
+  const refs = [...ci.matchAll(/uses: (actions\/[^@]+)@(\S+)/g)];
+  assert.ok(refs.length >= 2);
+  for (const [, , ref] of refs) assert.match(ref, /^[a-f0-9]{40}$/);
+  const { packages } = JSON.parse(readFileSync('package-lock.json', 'utf8'));
+  assert.deepEqual(packages['node_modules/node-domexception'], { resolved: 'packages/native-domexception', link: true });
+  assert.equal(packages['node_modules/fetch-blob/node_modules/node-domexception'], undefined);
+  assert.equal((await import('../packages/native-domexception/index.cjs')).default, globalThis.DOMException);
+  assert.equal((await import('node-domexception')).default, globalThis.DOMException);
+  assert.equal(typeof (await import('fetch-blob/from.js')).blobFromSync, 'function');
+});

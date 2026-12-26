@@ -1,3 +1,4 @@
+import dns from 'node:dns/promises';
 import assert from 'node:assert/strict';
 import { describe, it, before, after } from 'node:test';
 import { createTestHarness } from './support/test-harness.js';
@@ -769,6 +770,21 @@ describe('Tier 2: Boundary & Corner Cases Suite (F1-F9)', () => {
       profileId = profRes.data.id;
     });
 
+    it('accepts full-size files through both authenticated JSON envelopes only', async () => {
+      const send = (route, body) => harness.request(route, { method: 'POST', body, headers: authUser.authHeaders });
+      for (const [format, prefix] of [['csv', 'timestamp,status,note\n0,200,'], ['json', '[{"timestamp":0,"status":200}]']]) {
+        const content = prefix.padEnd(IMPORT_LIMITS.maxBytes, format === 'csv' ? '\t' : ' ');
+        for (const route of ['imports', 'import-preview']) {
+          const url = `/api-profiles/${profileId}/${route}`;
+          const res = await send(url, { format, content });
+          assert.equal(res.status, route === 'imports' ? 201 : 200);
+          assert.deepEqual(res.data.trace.observations.map(o => o.accepted), [true]);
+          assert.equal((await send(url, { format, content: content + ' ' })).status, 422);
+        }
+        assert.equal((await send('/simulations', { format, content })).status, 413);
+      }
+    });
+
     it('accepts CSV at exact 256KB body limit and rejects 256KB + 1 byte', () => {
       const maxBytes = IMPORT_LIMITS.maxBytes; // 262144 bytes
       const header = 'timestamp,status,note\n';
@@ -935,7 +951,7 @@ describe('Tier 2: Boundary & Corner Cases Suite (F1-F9)', () => {
       const jsonString = JSON.stringify(policy.exportJson);
       const parsed = JSON.parse(jsonString);
       assert.equal(parsed.apiName, specialName);
-      assert.ok(policy.markdownReport.includes(specialName));
+      assert.ok(policy.markdownReport.includes('Special &#60;Chars&#62; &#38; &#34;Quotes&#34; &#39; 🚀 API'));
     });
 
     it('guarantees safeEffectiveLimit rounds to at least 1 at lower boundary', () => {
@@ -1163,7 +1179,8 @@ describe('Tier 2: Boundary & Corner Cases Suite (F1-F9)', () => {
       assert.equal(isDisallowedIp('2600:1f18:43b7::1'), false);
     });
 
-    it('handles DNS resolution failure cleanly with 502 DNS_RESOLUTION_FAILED', async () => {
+    it('handles DNS resolution failure cleanly with 502 DNS_RESOLUTION_FAILED', async (t) => {
+      t.mock.method(dns, 'lookup', async () => { throw new Error('Synthetic DNS failure'); });
       await assert.rejects(
         resolveAndValidateHost('nonexistent-domain-that-does-not-exist-limitscope.invalid'),
         (err) => err.code === 'DNS_RESOLUTION_FAILED' && err.status === 502

@@ -1,3 +1,4 @@
+import { safeHeader } from '../evidence.js';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { secureFetch, validateTargetUrl } from './network-guard.js';
@@ -82,7 +83,8 @@ export function extractRateLimitHeaders(rawHeaders) {
   for (const [key, val] of Object.entries(rawHeaders ?? {})) {
     const lowerKey = key.toLowerCase();
     if (ALLOWED_HEADERS.has(lowerKey)) {
-      const stringVal = Array.isArray(val) ? val.join(', ') : String(val);
+      const stringVal = safeHeader(val);
+      if (stringVal === null) continue;
       extracted[lowerKey] = stringVal;
 
       if (lowerKey === 'ratelimit-limit' || lowerKey === 'x-ratelimit-limit') {
@@ -136,7 +138,7 @@ export async function performOneShotInspection(repository, { profileId, userId, 
       durationMs: response.durationMs,
       rateLimitHeaders,
       rawHeaders: {
-        'content-type': response.headers['content-type'] ?? null,
+        'content-type': safeHeader(response.headers['content-type']),
         date: response.headers['date'] ?? null,
       },
       extractedLimits,

@@ -1,3 +1,4 @@
+import { POLICY_EXAMPLE } from '../../../shared/policy-example.js';
 import { useState, useEffect, useRef } from 'react';
 import { api } from '../api/client.js';
 import { MODELS } from '../data/models.js';
@@ -86,6 +87,9 @@ export default function PolicyAdvisorPage({ profiles = [], activeProfileId, late
     }
   }
 
+  const example = policyData?.leadingModel && policyData.leadingModel !== 'generic' && policyData.exportJson?.parameters
+    ? null : POLICY_EXAMPLE;
+
   async function handleSimulate() {
     if (!selectedId) return;
     const selection = selectionVersion.current;
@@ -94,10 +98,10 @@ export default function PolicyAdvisorPage({ profiles = [], activeProfileId, late
     setError(null);
     try {
       const sim = await api.simulatePolicy(selectedId, {
-        model: policyData?.leadingModel && policyData.leadingModel !== 'generic' ? policyData.leadingModel : 'fixed-window',
-        parameters: policyData?.exportJson?.parameters ?? { limit: 10, windowMs: 1000 },
+        model: example?.model ?? policyData.leadingModel,
+        parameters: example?.parameters ?? policyData.exportJson.parameters,
         policy: policyData?.recommendations ?? {},
-        workload: { count: 30 },
+        workload: example?.workload ?? { count: 30 },
       });
       if (selection === selectionVersion.current && policy === policyVersion.current) setSimResult(sim);
     } catch (err) {
@@ -308,7 +312,9 @@ export default function PolicyAdvisorPage({ profiles = [], activeProfileId, late
           {/* Policy Simulation Widget */}
           <div className="panel simulation-widget-panel">
             <h2>Simulate Recommended Policy</h2>
-            <p>Runs a virtual test comparing unpaced burst client behavior against this recommended policy.</p>
+            <p>Compare an unpaced burst with the recommended pacing in virtual time.</p>
+            {example && <p role="note">Illustrative example only. No inferred model parameters are available.
+              Fixed window of {example.parameters.limit} requests per {example.parameters.windowMs} ms, {example.workload.count} requests total.</p>}
 
             <button
               type="button"

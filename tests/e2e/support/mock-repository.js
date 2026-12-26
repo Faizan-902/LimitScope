@@ -439,6 +439,7 @@ export function createMockRepository({ limits = {} } = {}) {
       return imp ? { ...importSummary(imp), trace: imp.trace, records: imp.records } : null;
     },
 
+    async countObservationImports(profileId) { return (await this.listObservationImports(profileId)).length; },
     async listObservationImports(profileId) {
       if (!isReady) throw new DatabaseOperationError();
       return [...tables.imports.values()]

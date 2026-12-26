@@ -120,6 +120,7 @@ function createMultiUserFixture() {
     async createBenchmark(record) { tables.benchmarks.set(record.id, record); return { id: record.id }; },
     async getBenchmark(id, userId) { const row = tables.benchmarks.get(id); return row?.userId === userId ? row : null; },
     async listBenchmarks(limit, userId) { return [...tables.benchmarks.values()].filter((row) => row.userId === userId).slice(0, limit); },
+    async countObservationImports(profileId) { return (await this.listObservationImports(profileId)).length; },
     async listObservationImports(profileId) {
       return [...tables.imports.values()].filter((item) => item.profile_id === profileId);
     },

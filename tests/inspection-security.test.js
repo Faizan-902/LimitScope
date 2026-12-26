@@ -686,3 +686,16 @@ test('Anti-DDoS: Persistent budget enforcement and quota exhaustion', async (t) 
     await disconnectPrisma();
   }
 });
+
+test('inspection evidence omits unsafe or long values and keeps safe invalid hints', () => {
+  const { rateLimitHeaders, extractedLimits } = extractRateLimitHeaders({
+    'retry-after': 'Bearer synthetic',
+    'ratelimit-limit': 'password=synthetic',
+    'ratelimit-policy': ['60', 'secret: marker'],
+    'x-ratelimit-reset': 'x'.repeat(129),
+    'ratelimit-remaining': '1\r\n',
+    'ratelimit-reset': 'unknown',
+  });
+  assert.deepEqual(rateLimitHeaders, { 'ratelimit-reset': 'unknown' });
+  assert.ok(Object.values(extractedLimits).every(value => value === null));
+});

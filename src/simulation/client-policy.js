@@ -1,3 +1,5 @@
+import { POLICY_EXAMPLE } from '../shared/policy-example.js';
+
 /**
  * Algorithm-Aware Client Policy Advisor
  * Synthesizes observed rate-limit behavior and inferred algorithm candidates
@@ -180,7 +182,8 @@ export function generateClientPolicy({
     generatedAt,
     apiName: profile.name ?? 'Unknown API',
     leadingModel: modelName,
-    tiedModels: isAmbiguous ? [...new Set(candidates.map((c) => c.model))].sort() : [modelName],
+    ...(!leadingCandidate && { simulationExample: POLICY_EXAMPLE }),
+    tiedModels: !leadingCandidate ? [] : isAmbiguous ? [...new Set(candidates.map((c) => c.model))].sort() : [modelName],
     tiedCandidates: isAmbiguous ? candidates.map(({ model, parameters }) => ({ model, parameters })) : [],
     isAmbiguous,
     parameters: leadingCandidate?.parameters ?? null,
@@ -188,7 +191,7 @@ export function generateClientPolicy({
     modelGuidance,
   };
 
-  const markdownReport = generateMarkdownReport({ profile, exportJson, leadingCandidate, isAmbiguous });
+  const markdownReport = generateMarkdownReport({ profile, exportJson, isAmbiguous });
   const clientCodeSnippet = generateClientCodeSnippet(recommendations);
 
   return {
@@ -234,13 +237,28 @@ export function restoreClientPolicy(saved) {
   policyInteger(recommendations.safeRequestBudget?.value, 'safeRequestBudget', Number.MAX_SAFE_INTEGER);
   policyInteger(recommendations?.maxInFlightRequests?.value, 'maxInFlightRequests', MAX_RECOMMENDED_CONCURRENCY);
   const leadingModel = exportJson.leadingModel ?? 'generic';
+  // Rebuild older illustrative exports in memory without rewriting saved records.
+  const restoredExport = {
+    ...exportJson,
+    ...(exportJson.recommendations && { recommendations }),
+    ...(leadingModel === 'generic' && {
+      simulationExample: POLICY_EXAMPLE,
+      tiedModels: [],
+      ...(exportJson.modelGuidance && { modelGuidance: getModelSpecificGuidance('generic', null, false) }),
+    }),
+  };
   return {
     ...saved,
     recommendations,
-    exportJson: exportJson.recommendations ? { ...exportJson, recommendations } : exportJson,
+    exportJson: restoredExport,
+    markdownReport: generateMarkdownReport({
+      profile: { name: exportJson.apiName },
+      exportJson: { ...restoredExport, recommendations, leadingModel, modelGuidance: restoredExport.modelGuidance ?? [] },
+      isAmbiguous: Boolean(exportJson.isAmbiguous),
+    }),
     leadingModel,
     isAmbiguous: Boolean(exportJson.isAmbiguous),
-    modelGuidance: exportJson.modelGuidance ?? [],
+    modelGuidance: restoredExport.modelGuidance ?? [],
     clientCodeSnippet: generateClientCodeSnippet(recommendations),
     safeEffectiveLimit: recommendations.safeRequestBudget?.value,
     suggestedIntervalMs: recommendations.suggestedIntervalMs?.value,
@@ -305,20 +323,29 @@ function getModelSpecificGuidance(modelName, parameters, isAmbiguous) {
       guidance.push({
         type: 'algorithm_mechanics',
         title: 'Generic Conservative Policy',
-        text: 'Pacing evenly spaced requests with exponential backoff protects against throttling regardless of backend algorithm.',
+        text: 'No limiter was inferred. Test the suggested pacing before relying on it.',
       });
   }
 
   return guidance;
 }
 
-function generateMarkdownReport({ profile, exportJson, leadingCandidate: _leadingCandidate, isAmbiguous }) {
+// Encode punctuation as character references so Markdown renders it literally.
+function markdownText(value) {
+  return String(value).replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]+/g, ' ')
+    .replace(/[!-/:-@[-`{-~]/g, char => `&#${char.charCodeAt(0)};`);
+}
+
+function generateMarkdownReport({ profile, exportJson, isAmbiguous }) {
   const rec = exportJson.recommendations;
+  const example = exportJson.simulationExample;
+  const evidence = example
+    ? `**No inferred model.** Illustrative simulation only. Fixed window of ${example.parameters.limit} requests per ${example.parameters.windowMs} ms, ${example.workload.count} requests total.`
+    : `**Inferred Leading Model:** \`${exportJson.leadingModel}\`\n**Ambiguity Status:** ${isAmbiguous ? '⚠️ Multiple Plausible Models' : '✅ Unique Leading Model'}`;
   return `# LimitScope Client Policy Advisory Report
 
-**API Profile:** ${profile.name ?? 'Registered API'}
-${exportJson.generatedAt ? `**Generated:** ${exportJson.generatedAt}\n` : ''}**Inferred Leading Model:** \`${exportJson.leadingModel}\`
-**Ambiguity Status:** ${isAmbiguous ? '⚠️ Multiple Plausible Models' : '✅ Unique Leading Model'}
+**API Profile:** ${markdownText(profile.name ?? 'Registered API')}
+${exportJson.generatedAt ? `**Generated:** ${exportJson.generatedAt}\n` : ''}${evidence}
 
 ## 1. Pacing & Concurrency Recommendations
 
@@ -328,7 +355,7 @@ ${exportJson.generatedAt ? `**Generated:** ${exportJson.generatedAt}\n` : ''}**I
 | **Suggested Request Interval** | ${rec.suggestedIntervalMs.value} ms | *${rec.suggestedIntervalMs.tag}* |
 | **Cooldown / Base Backoff** | ${rec.cooldownMs.value} ms | *${rec.cooldownMs.tag}* |
 | **Max In-Flight Concurrency** | ${rec.maxInFlightRequests.value} active requests | *${rec.maxInFlightRequests.tag}* |
-| **Client Queue Capacity** | ${rec.backpressureQueueSize.value} requests | *${rec.backpressureQueueSize.tag}* |
+| **Client Queue Capacity** | ${rec.backpressureQueueSize?.value ?? 'Unavailable'} requests | *${rec.backpressureQueueSize?.tag ?? 'Unavailable'}* |
 
 ## 2. Algorithm-Specific Insights
 ${exportJson.modelGuidance.map((g) => `### ${g.title}\n${g.text}`).join('\n\n')}

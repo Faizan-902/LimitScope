@@ -75,6 +75,6 @@ export function simulatePolicy({
       rejectionRateReduction: naiveRejectionRate - pacedRejectionRate,
       isRegression: pacedRejected > naiveRejected,
     },
-    note: 'Results are simulated based on discrete-event virtual time and the inferred candidate model; actual provider behavior may vary.',
+    note: 'Results are simulated based on discrete-event virtual time and the selected model and parameters; actual provider behavior may vary.',
   };
 }

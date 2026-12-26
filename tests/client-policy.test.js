@@ -563,3 +563,19 @@ test('client policy advisor: defensively handles non-finite capacity with valid 
   assert.equal(restored.leadingModel, policy.leadingModel);
   assert.equal(restored.isAmbiguous, policy.isAmbiguous);
 });
+
+test('illustrative policies and older exports disclose defaults and escape profile fields', () => {
+  const name = '🧪\n## [x](y) <b> & *text*';
+  const current = generateClientPolicy({ profile: { name } });
+  const legacy = { ...current.exportJson, tiedModels: ['generic'] };
+  delete legacy.simulationExample;
+  for (const policy of [current, restoreClientPolicy({ exportJson: legacy, markdownReport: 'Unique Leading Model' })]) {
+    assert.deepEqual(policy.exportJson.tiedModels, []);
+    assert.equal(policy.exportJson.apiName, name);
+    assert.equal(policy.exportJson.simulationExample.parameters.limit, 10);
+    assert.match(policy.markdownReport, /No inferred model.*Illustrative.*10 requests per 1000 ms, 30 requests/);
+    assert.doesNotMatch(policy.markdownReport, /Unique Leading Model|\n## \[x\]|<b>|\*text\*/);
+    const line = policy.markdownReport.split('\n')[2].slice('**API Profile:** '.length);
+    assert.equal(line.replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n))), name.replace('\n', ' '));
+  }
+});

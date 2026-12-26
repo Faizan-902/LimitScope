@@ -1,3 +1,4 @@
+import { MAX_IMPORT_BODY_BYTES } from '../shared/import-limits.js';
 import express from 'express';
 import helmet from 'helmet';
 import cookieParser from 'cookie-parser';
@@ -117,15 +118,22 @@ export function createApp({
 
   app.use('/api/v1', createOriginGuard(allowedOrigins));
   for (const path of HEALTH_PATHS) app.get(path, handleHealth);
-  for (const path of READY_PATHS) app.get(path, handleReady);
+  for (const path of READY_PATHS) app.get(path, guards.readinessMiddleware, handleReady);
+  app.use('/api/v1', guards.generalMiddleware);
   const jsonParser = express.json({ limit: API_LIMITS.maxJsonBodyBytes, strict: true, inflate: false });
+  const importParser = express.json({ limit: MAX_IMPORT_BODY_BYTES, strict: true, inflate: false });
   const boundedRawParser = express.raw({ limit: API_LIMITS.maxJsonBodyBytes, inflate: false, type: () => true });
   app.use('/api/v1', (request, response, next) => {
     const hasBody = Number(request.headers['content-length'] ?? 0) > 0 || request.headers['transfer-encoding'] !== undefined;
     if (!hasBody) return next();
+    // Defer the larger envelope until authentication, CSRF and computation guards pass.
+    if (authMiddleware && request.method === 'POST' && request.is('application/json')
+      && /^\/api-profiles\/[^/]+\/(imports|import-preview)\/?$/i.test(request.path)) {
+      response.locals.importBody = true;
+      return next();
+    }
     return (request.is('application/json') ? jsonParser : boundedRawParser)(request, response, next);
   });
-  app.use('/api/v1', guards.generalMiddleware);
   if (authMiddleware) {
     app.use('/api/v1', authMiddleware.authenticate);
     // Must run after authenticate: the check only applies to requests that
@@ -133,6 +141,13 @@ export function createApp({
     app.use('/api/v1', authMiddleware.verifyCsrf);
   }
   app.use('/api/v1', guards.expensiveMiddleware);
+  app.use('/api/v1', (request, response, next) => {
+    if (!response.locals.importBody) return next();
+    return authMiddleware.requireAuth(request, response, error => {
+      if (error) return next(error);
+      return importParser(request, response, next);
+    });
+  });
   app.use('/api/v1', (request, _response, next) => {
     if (request.method !== 'POST') return next();
     const hasBody = Number(request.headers['content-length'] ?? 0) > 0 || request.headers['transfer-encoding'] !== undefined;
@@ -189,7 +204,7 @@ export function createApp({
       return response.status(503).json({ error: { code: 'STORAGE_CAPACITY_REACHED', message: 'The local record capacity is full; operator maintenance is required' } });
     }
     if (error?.type === 'entity.too.large') {
-      return response.status(413).json({ error: { code: 'PAYLOAD_TOO_LARGE', message: `JSON body exceeds ${API_LIMITS.maxJsonBodyBytes} bytes` } });
+      return response.status(413).json({ error: { code: 'PAYLOAD_TOO_LARGE', message: `JSON body exceeds ${response.locals.importBody ? MAX_IMPORT_BODY_BYTES : API_LIMITS.maxJsonBodyBytes} bytes` } });
     }
     if (error?.type === 'entity.parse.failed' || error instanceof SyntaxError) {
       return response.status(400).json({ error: { code: 'MALFORMED_JSON', message: 'Request body must be valid JSON' } });

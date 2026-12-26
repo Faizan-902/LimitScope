@@ -135,3 +135,17 @@ test('Prisma repositories, models, relations, transactions and budget reservatio
     DatabaseCapacityError,
   );
 });
+
+test('Prisma import summaries exclude evidence and use a profile-scoped count', async () => {
+  const profileId = randomUUID();
+  let query, countQuery;
+  const repo = createRepositories({ $transaction() {}, simulationRun: {}, apiObservationImport: {
+    async findMany(options) { query = options; return []; },
+    async count(options) { countQuery = options; return 7; },
+  } });
+  await repo.listObservationImports(profileId);
+  assert.deepEqual(query.where, { profileId });
+  assert.deepEqual(query.select, { id: true, profileId: true, sourceFormat: true, observationCount: true, createdAt: true });
+  assert.equal(await repo.countObservationImports(profileId), 7);
+  assert.deepEqual(countQuery, { where: { profileId } });
+});

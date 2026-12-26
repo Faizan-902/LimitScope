@@ -95,3 +95,37 @@ test('inference evidence hashes ignore JSON field order and still reject differe
   imported.trace.observations[1].accepted = true;
   await assert.rejects(dispatch(router, `/api-profiles/${profileId}/policy`, { inferenceId: result.data.id, importId }), /does not match/);
 });
+
+test('CSV checks width and expansion even for sparse records, before processing the tail', () => {
+  const header = n => ['timestamp', 'status', ...Array.from({ length: n - 2 }, (_, i) => 'x' + i)].join(',') + '\n';
+  const parse = text => normalizeImport(text, { format: 'csv' });
+  assert.equal(parse(header(128) + '0,200\n'.repeat(500)).records.length, 500);
+  assert.throws(() => parse(header(129) + '0,200'), /128 columns/);
+  assert.throws(() => parse(header(2) + ','.repeat(128)), /128 columns/);
+  assert.throws(() => parse(header(128) + '0,200\n'.repeat(501) + '"'), /64000 expanded cells/);
+  assert.throws(() => parse(header(2) + '0,200\n'.repeat(2001) + '"'), /2000 records/);
+});
+
+test('comparison only counts imports and requests the latest snapshot per owner profile', async () => {
+  const profileIdA = randomUUID(), profileIdB = randomUUID();
+  const router = createV1Router({ repository: {
+    async getApiProfile(id) { return { id, userId: 'owner' }; },
+    async countObservationImports(id) { return id === profileIdA ? 10 : 20; },
+    async listInspectionSnapshots(id, options) { assert.equal(options.limit, 1); return [{ id }]; },
+  } });
+  const { data } = await dispatch(router, '/api-profiles/compare', { profileIdA, profileIdB });
+  assert.deepEqual([data.profileA.importCount, data.profileB.importCount], [10, 20]);
+  assert.equal(data.profileB.latestSnapshot.id, profileIdB);
+});
+
+test('notes reject credential patterns and controls before storage while allowing multiline text', async () => {
+  let writes = 0;
+  const router = createV1Router({ repository: {
+    async createApiProfile(profile) { writes++; return profile; },
+  } });
+  for (const notes of ['password=synthetic', 'refresh_token: marker', 'Basic marker', 'bad\0text', 'secret:\nmarker']) {
+    await assert.rejects(dispatch(router, '/api-profiles', { name: 'fixture', notes }), { status: 422 });
+  }
+  assert.equal(writes, 0);
+  assert.equal((await dispatch(router, '/api-profiles', { name: 'fixture', notes: 'one\ntwo' })).status, 201);
+});

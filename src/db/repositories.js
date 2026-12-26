@@ -575,10 +575,19 @@ export function createRepositories(dbOrPool, { storageLimits = STORAGE_LIMITS, u
       });
     },
 
+    async countObservationImports(profileId) {
+      return safely(async () => {
+        if (prisma) return prisma.apiObservationImport.count({ where: { profileId } });
+        const result = await pool.query('SELECT count(*)::int AS count FROM api_observation_imports WHERE profile_id = $1', [profileId]);
+        return result.rows[0].count;
+      });
+    },
+
     async listObservationImports(profileId) {
       return safely(async () => {
         if (prisma) {
           const rows = await prisma.apiObservationImport.findMany({
+            select: { id: true, profileId: true, sourceFormat: true, observationCount: true, createdAt: true },
             where: { profileId },
             take: 100,
             orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],

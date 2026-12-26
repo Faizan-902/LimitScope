@@ -1,19 +1,28 @@
+import { safeEvidenceText } from './evidence.js';
+import { MAX_IMPORT_BYTES } from '../shared/import-limits.js';
 import { RequestValidationError } from './errors.js';
 import { TRACE_LIMITS } from '../simulation/trace-generation.js';
 
-export const IMPORT_LIMITS = Object.freeze({ maxBytes: 256 * 1024, maxRecords: 2000 });
+export const IMPORT_LIMITS = Object.freeze({ maxBytes: MAX_IMPORT_BYTES, maxRecords: 2000, maxColumns: 128, maxExpandedCells: 64000 });
 const HEADER_ALLOWLIST = new Set(['ratelimit-limit', 'ratelimit-remaining', 'ratelimit-reset', 'retry-after', 'x-ratelimit-limit', 'x-ratelimit-remaining', 'x-ratelimit-reset']);
-const CREDENTIAL_LIKE_TEXT = /\b(?:(?:Bearer|Basic|Token)\s+\S+|(?:authorization|cookie|set-cookie|api[_-]?key|(?:access|refresh|id)[_-]?token|secret|password)\s*[:=]\s*\S+)/i;
-const CONTROL_CHARACTER = /[\x00-\x1f\x7f]/;
 const MAX_ABSOLUTE_TIMESTAMP_MS = 8_640_000_000_000_000; // JavaScript Date range
 
-function csvRows(text) {
+function csvRows(text, mapping) {
   const rows = [];
   let line = 1, startLine = 1;
   let row = [], cell = '', quoted = false, closedQuote = false;
   const finishRow = () => {
     row.push(cell);
-    if (row.some((value) => value.trim() !== '')) rows.push({ values: row, line: startLine });
+    if (row.some((value) => value.trim() !== '')) {
+      // The first nonblank row holds column names. Charge omitted trailing cells too.
+      if (rows.length > IMPORT_LIMITS.maxRecords) {
+        throw new RequestValidationError(`Import must contain 1 through ${IMPORT_LIMITS.maxRecords} records`);
+      }
+      if (rows.length && rows.length * rows[0].values.length > IMPORT_LIMITS.maxExpandedCells) {
+        throw new RequestValidationError(`CSV exceeds ${IMPORT_LIMITS.maxExpandedCells} expanded cells`);
+      }
+      rows.push({ values: row, line: startLine });
+    }
     row = [];
     cell = '';
     closedQuote = false;
@@ -33,8 +42,14 @@ function csvRows(text) {
     } else if (char === '"') {
       if (cell || closedQuote) throw new RequestValidationError(`CSV row ${line} contains an invalid quotation`);
       quoted = true;
-    } else if (char === ',') { row.push(cell); cell = ''; closedQuote = false; }
-    else if (isNewline) {
+    } else if (char === ',') {
+      if (row.length + 1 >= IMPORT_LIMITS.maxColumns) {
+        throw new RequestValidationError(`CSV row ${startLine} exceeds ${IMPORT_LIMITS.maxColumns} columns`);
+      }
+      row.push(cell);
+      cell = '';
+      closedQuote = false;
+    } else if (isNewline) {
       if (isCrLf) i += 1;
       finishRow();
       startLine = ++line;
@@ -50,12 +65,15 @@ function csvRows(text) {
   if (new Set(headers.map((header) => header.toLowerCase())).size !== headers.length || headers.some((header) => !header)) {
     throw new RequestValidationError('CSV headers must be non-empty and unique (case-insensitive)');
   }
+  const fields = new Set(['timestamp', 'status', 'accepted', 'requestId'].map(key => mapping[key] ?? key));
+  const selected = headers.map((name, index) => ({ name, index }))
+    .filter(({ name }) => fields.has(name) || HEADER_ALLOWLIST.has(name.toLowerCase()));
   return rows.map(({ values, line: rowLine }) => {
     const location = `CSV row ${rowLine}`;
     if (values.length > headers.length) {
       throw new RequestValidationError(`${location} has more fields than headers`);
     }
-    return { location, record: Object.fromEntries(headers.map((header, index) => [header, values[index] ?? ''])) };
+    return { location, record: Object.fromEntries(selected.map(({ name, index }) => [name, values[index] ?? ''])) };
   });
 }
 
@@ -89,7 +107,7 @@ export function normalizeImport(input, { format, mapping = {}, statusMapping = {
       || typeof mapping[key] !== 'string' || mapping[key].length > 100)) throw new RequestValidationError('mapping contains unsupported field names');
   let records;
   if (format === 'csv') {
-    records = csvRows(text);
+    records = csvRows(text, mapping);
   } else {
     let parsed;
     try { parsed = JSON.parse(text); } catch { throw new RequestValidationError('JSON import is malformed'); }
@@ -129,7 +147,7 @@ export function normalizeImport(input, { format, mapping = {}, statusMapping = {
     else throw new RequestValidationError(`${location} needs an explicit accepted outcome or a mapped HTTP status`);
     const rawId = get('requestId', `import-${index + 1}`);
     const requestId = Number.isFinite(rawId) ? String(rawId) : rawId;
-    if (typeof requestId !== 'string' || requestId.length > 100 || CONTROL_CHARACTER.test(requestId) || CREDENTIAL_LIKE_TEXT.test(requestId)) {
+    if (!safeEvidenceText(requestId, 100)) {
       throw new RequestValidationError(`${location} has an invalid or credential-like request identifier`);
     }
     const headers = {};
@@ -139,7 +157,7 @@ export function normalizeImport(input, { format, mapping = {}, statusMapping = {
         const name = key.toLowerCase();
         if (!HEADER_ALLOWLIST.has(name)) continue;
         const value = Number.isFinite(rawValue) ? String(rawValue) : rawValue;
-        if (typeof value === 'string' && value.length <= 128 && !CONTROL_CHARACTER.test(value) && !CREDENTIAL_LIKE_TEXT.test(value)) headers[name] = value;
+        if (safeEvidenceText(value)) headers[name] = value;
       }
     }
     return { sourceIndex: index, time, status, accepted, requestId, headers };

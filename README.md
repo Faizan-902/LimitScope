@@ -4,7 +4,17 @@
 
 LimitScope is a simulation-first rate-limit analysis project for developers who need to understand throttling from observable request outcomes. It replays a trace against a finite set of candidate algorithms and parameters, shows which candidates fit, and makes uncertainty visible when more than one explanation produces the same observations.
 
-> **Project status:** An experimental project under active development, not production-ready. The [production-readiness audit](docs/audits/production-readiness-audit.md) tracks implemented fixes and verification gaps. Treat generated policies as suggestions based on the supplied evidence. Keep hosted active inspection disabled until staging safety checks pass.
+## Start here
+
+Try the [live dashboard](https://limitscope-staging.vercel.app) or follow the [local setup](#quick-start). For a first experiment, simulate a burst of six requests against a fixed window that allows five. Compare that trace with a sliding log at the same limit. Both models reject the sixth request. What could distinguish them?
+
+- Read the [requirements](docs/REQUIREMENTS.md) and [roadmap](docs/ROADMAP.md) for the demonstration and its acceptance criteria.
+- Explore the [architecture](docs/architecture.md), [technology choices](docs/TECH_STACK.md) and [decision log](docs/DECISIONS.md).
+- For development, see [engineering practices](docs/BEST_PRACTICES.md), [project context](AI_CONTEXT.md), [assistant guidance](AGENTS.md) and [progress](docs/PROGRESS.md).
+
+## Project status
+
+The public deployment serves the dashboard and API. Email verification and password recovery still need a successful SMTP check. Hosted active inspection is disabled. See the [production-readiness audit](docs/audits/production-readiness-audit.md) for earlier findings and the [progress log](docs/PROGRESS.md) for release updates.
 
 ## Why LimitScope?
 

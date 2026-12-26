@@ -55,6 +55,7 @@ function fixtureRepository() {
     async getApiProfile(id) { return tables.profiles.get(id) ?? null; },
     async createObservationImport(record) { tables.imports.set(record.id, { ...record, profile_id: record.profileId }); return { id: record.id, profile_id: record.profileId, source_format: record.format, observation_count: record.records.length, created_at: 'now' }; },
     async getObservationImport(id) { return tables.imports.get(id) ?? null; },
+    async countObservationImports(profileId) { return (await this.listObservationImports(profileId)).length; },
     async listObservationImports(profileId) { return [...tables.imports.values()].filter((record) => record.profileId === profileId); },
   };
 }

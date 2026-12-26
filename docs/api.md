@@ -6,7 +6,10 @@ The API runs at `/api/v1` and accepts JSON request bodies. Analysis and profile 
 
 | Input | API bound |
 | --- | ---: |
-| JSON request body | 256 KiB |
+| Default JSON request body | 256 KiB |
+| Authenticated import preview and save | 256 KiB UTF-8 file, 1,544 KiB serialized JSON |
+| CSV dimensions | 128 columns, 2,000 records, 64,000 cells including missing trailing fields |
+| Readiness across all aliases | 30 per minute per client IP per process |
 | Generated simulation | 2,000 requests; duration at most the simulation limit (one day) |
 | Inference | 2,000 observations, 100 candidates, 25,000 candidate-request evaluations |
 | Experiment selection | 20 candidates, 20 schedules, 10 requests per schedule, 20,000 candidate-request evaluations |

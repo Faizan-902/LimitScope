@@ -1,4 +1,27 @@
-# Architecture and phase plan
+# Architecture and data
+
+## User journey
+
+A signed-in developer generates a virtual trace or imports authorized observations, ranks candidate models and reviews ties. They can test another schedule in simulation and revisit saved results in History.
+
+## Request path
+
+1. The inference screen submits a trace and a candidate grid to `POST /api/v1/inference`.
+2. Express checks the session, CSRF token and input. The simulation core bounds the work before replaying each candidate.
+3. The repository enforces the account quota and saves the result under the signed-in user. Concurrent creates share a transaction lock for the quota check and insert.
+4. The client displays the ranking and tied candidates. Correct invalid inputs before retrying. After a lost response, check History before repeating the write.
+
+## Data model
+
+| Entity | Primary key | Reference | Rule |
+| --- | --- | --- | --- |
+| User | id | — | Unique email |
+| Session | id | userId → User | One user may have multiple sessions |
+| ApiProfile | id | userId → User | New profiles require an owner |
+| ApiObservationImport | id | profileId → ApiProfile | Deleting the profile removes its imports |
+| InferenceRun | id | userId → User | Reads and deletes check ownership |
+
+See the [Prisma schema](../prisma/schema.prisma) and [repository operations](../src/db/repositories.js) for the full model.
 
 ## Current state
 

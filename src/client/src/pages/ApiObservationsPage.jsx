@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api/client.js';
 import { EmptyState, Notice, PageHeader, SectionHeading } from '../components/Notice.jsx';
-
-const MAX_IMPORT_BYTES = 256 * 1024;
+import { MAX_IMPORT_BYTES, MAX_IMPORT_BODY_BYTES } from '../../../shared/import-limits.js';
 
 function parseStatusCodes(value, label) {
   const parts = value.split(',').map((part) => part.trim());
@@ -198,6 +197,9 @@ export default function ApiObservationsPage({
       if (!profile) throw new Error('Select a registered API first.');
       if (new TextEncoder().encode(fileText).length > MAX_IMPORT_BYTES) throw new Error('Import files are limited to 256 KiB.');
       const request = importRequest();
+      if (new TextEncoder().encode(JSON.stringify(request)).length > MAX_IMPORT_BODY_BYTES) {
+        throw new Error('Encoded import exceeds 1,544 KiB. Shorten the field mappings or split the file.');
+      }
       const result = await api.previewObservations(profile.id, request);
       if (previewVersion.current === version) {
         setPreview(result);
@@ -353,7 +355,7 @@ export default function ApiObservationsPage({
         {importError && <Notice tone="error" title="Observation request failed">{importError}</Notice>}
         {message && <Notice tone="success">{message}</Notice>}
         {profile ? <form className="form-panel" onSubmit={prepareImport}>
-          <div className="field-group"><label htmlFor="observation-file">CSV or JSON file · 256 KiB max</label><input id="observation-file" type="file" accept=".csv,.json,text/csv,application/json" onChange={readImportFile} /></div>
+          <div className="field-group"><label htmlFor="observation-file">CSV or JSON file · 256 KiB max · 1,544 KiB encoded request max</label><input id="observation-file" type="file" accept=".csv,.json,text/csv,application/json" onChange={readImportFile} /></div>
           <div className="field-group"><label htmlFor="import-format">Format</label><select id="import-format" value={format} onChange={(event) => { invalidatePreview(); setFormat(event.target.value); }}><option value="csv">CSV</option><option value="json">JSON</option></select></div>
           <fieldset className="parameter-fieldset"><legend>Field and outcome mapping</legend><div className="form-grid">
             <div className="field-group"><label htmlFor="map-time">Timestamp field</label><input id="map-time" value={timeField} onChange={(event) => { invalidatePreview(); setTimeField(event.target.value); }} /></div>

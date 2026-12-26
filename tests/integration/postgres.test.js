@@ -403,6 +403,11 @@ integration('profile and import quotas isolate accounts and release capacity aft
     await assert.rejects(createImport(direct, importIds[2], profileIds[1]), DatabaseCapacityError);
     await assert.rejects(createImport(expanded, importIds[2], profileIds[1]), DatabaseCapacityError);
     await createImport(expanded, importIds[2], profileIds[2]);
+    for (const adapter of [repository, direct]) {
+      assert.equal(await adapter.countObservationImports(profileIds[0]), 1);
+      assert.equal(await adapter.countObservationImports(profileIds[1]), 0);
+      assert.equal(await adapter.countObservationImports(profileIds[2]), 1);
+    }
     assert.equal(await repository.deleteObservationImport(savedId, profileIds[1]), false);
     assert.equal(await repository.deleteObservationImport(savedId, profileIds[0]), true);
     await createImport(repository, savedId, profileIds[0]);
