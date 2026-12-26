@@ -6,7 +6,7 @@ A clean copy of the working tree, including the local DOMException package, inst
 
 The local API and Vite started. Health and readiness returned 200. Through the Vite proxy, a synthetic account simulated six requests, matched two models, created an experiment, previewed and saved CSV observations, generated a policy from matching evidence and retrieved a saved simulation. Pacing avoided 15 rejections in the 20-request fixture. The servers and disposable database were stopped afterward.
 
-This check used local mail simulation. Browser interaction, hosted mail delivery, Google sign-in, production retention and CI for the uncommitted working tree remain unverified.
+A repeat run on [efbfc00](https://github.com/Faizan-902/LimitScope/commit/efbfc00) confirmed the same results using an isolated PostgreSQL 16.15 instance on loopback port 5433 because Docker was unavailable. The dependency audit reported zero known vulnerabilities. [GitHub CI](https://github.com/Faizan-902/LimitScope/actions/runs/51940839241) passed all three Node.js jobs. The local workflow used simulated mail and HTTP requests through Vite. Hosted email delivery, a fresh interactive Google login and scheduled retention still need confirmation.
 
 ## 2026-12-23 — Publish the tested main branch
 

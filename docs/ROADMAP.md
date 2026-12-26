@@ -13,6 +13,7 @@ Demonstrate [F01–F03](REQUIREMENTS.md) by sending six virtual requests at 900 
 For F04–F05, import authorized observations, fit a grid, associate the matching evidence and compare paced and unpaced rejection counts.
 
 - [ ] Verify account confirmation and password recovery through the hosted mail provider.
+- [ ] Confirm a fresh Google sign-in returns to the dashboard and survives a reload.
 - [ ] Confirm a scheduled retention run in production.
 
 ## Later versions

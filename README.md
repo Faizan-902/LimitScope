@@ -100,6 +100,7 @@ Hosted mode requires an exact HTTPS `APP_ORIGIN` (or a validated Vercel Preview 
 ```sh
 npm test
 npm run test:integration
+node --test tests/review/*.test.js
 npm run test:e2e
 npm run test:frontend
 npm run lint
@@ -108,7 +109,7 @@ npm audit --audit-level=high
 npm run benchmark
 ```
 
-Database-backed tests require an **explicit disposable test database**. They skip when `LIMITSCOPE_TEST_DATABASE_URL` is unset and never fall back to `DATABASE_URL`. Apply migrations to the test database first:
+For the full verification sequence, set `DATABASE_URL`, `DIRECT_URL` and `LIMITSCOPE_TEST_DATABASE_URL` in the shell to the same **disposable test database** before running any commands. They skip when `LIMITSCOPE_TEST_DATABASE_URL` is unset and never fall back to `DATABASE_URL`. Apply migrations to the test database first:
 
 ```sh
 DATABASE_URL='postgresql://…/limitscope_test' \

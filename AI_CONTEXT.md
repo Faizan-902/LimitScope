@@ -4,4 +4,4 @@ LimitScope helps developers understand throttling by replaying observable result
 
 The [technology choices](docs/TECH_STACK.md) keep simulation independent of Express, React and PostgreSQL. See [requirements](docs/REQUIREMENTS.md) and [progress](docs/PROGRESS.md) before changing a workflow.
 
-The outstanding release question is whether the configured mail provider can deliver verification and recovery messages. The owner manages the SMTP password. Hosted inspection stays disabled. Fit scores describe agreement on a finite trace and cannot identify a provider with certainty.
+Open hosted checks include verification and recovery email delivery, a fresh Google sign-in and scheduled retention. The owner manages the SMTP password. Hosted inspection stays disabled. Fit scores describe agreement on a finite trace and cannot identify a provider with certainty.
