@@ -183,6 +183,8 @@ describe('LimitScope dashboard', () => {
     expect(await screen.findByText('Multiple models tie')).toBeInTheDocument();
     expect(screen.getByText('Multiple configurations tie')).toBeInTheDocument();
     expect(screen.getByText('1 identical prediction group')).toBeInTheDocument();
+    expect(screen.getByText('Best agreement by model')).toBeInTheDocument();
+    expect(screen.getAllByRole('meter').length).toBeGreaterThan(0);
     expect(screen.getAllByText('Best tie').length).toBe(3);
     expect(submitted.trace).toEqual(buildObservableTrace(traceWithHiddenData));
     expect(submitted.trace.groundTruth).toBeUndefined();
@@ -322,6 +324,30 @@ describe('LimitScope dashboard', () => {
     expect(await screen.findByText('Validated preview')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Confirm import and analyze trace' }));
     expect(onAnalyze).toHaveBeenCalledWith(trace, { importId: 'import-1', profileId: profile.id });
+  });
+
+  it('previews pasted JSON as a report and discards it on edits', async () => {
+    const user = userEvent.setup();
+    const profile = { id: 'profile1', name: 'Authorized source', created_at: 'now' };
+    let submitted;
+    globalThis.fetch = fetchFor({
+      'GET /api/v1/api-profiles': async () => jsonResponse({ items: [profile] }),
+      'GET /api/v1/api-profiles/profile1': async () => jsonResponse(profile),
+      'POST /api/v1/api-profiles/profile1/import-preview': async options => {
+        submitted = JSON.parse(options.body);
+        return jsonResponse({ records: [200, 429].map(status => ({ timestampMs: 0, status, accepted: status === 200, headers: {} })) });
+      },
+    });
+    render(<ApiObservationsPage user={{ id: 'u1' }} />);
+    await user.click(await screen.findByRole('button', { name: /Authorized source/ }));
+    const input = screen.getByLabelText(/Paste or edit/);
+    const content = '[{"timestamp":0,"status":200},{"timestamp":0,"status":429}]';
+    fireEvent.change(input, { target: { value: content } });
+    await user.click(screen.getByText('Preview and validate'));
+    expect(await screen.findByText(/1 accepted · 1 rejected/)).toBeInTheDocument();
+    expect(submitted).toMatchObject({ format: 'json', content });
+    fireEvent.change(input, { target: { value: '' } });
+    expect(screen.queryByText('Request outcomes over time')).toBeNull();
   });
 
   it('rejects an oversized file before reading its contents', async () => {

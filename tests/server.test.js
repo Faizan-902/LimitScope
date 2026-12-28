@@ -1,3 +1,4 @@
+import { createRecorder } from '../src/client/public/limitscope-recorder.mjs';
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { createServer, request as httpRequest } from 'node:http';
@@ -859,7 +860,17 @@ test('Groq explanations require ownership and a key, share only aggregates and r
     return Response.json({ choices: [{ finish_reason: 'stop', message: { content: 'One fit.' } }] });
   });
   await withApi({ repository }, async base => {
-    const saved = await (await jsonRequest(base, '/inference', { trace: simpleTrace, searchSpace: simpleSearch })).json();
+    const headers = { authorization: 'Bearer mock-token' };
+    const profile = await (await jsonRequest(base, '/api-profiles', { name: 'Recorder fixture' }, { headers })).json();
+    const recorder = createRecorder();
+    recorder.record(0, new Response('private payload'));
+    recorder.record(1, new Response(null, { status: 429 }));
+    const imported = await jsonRequest(base, `/api-profiles/${profile.id}/imports`, {
+      format: 'json', content: recorder.exportJSON(),
+    }, { headers });
+    assert.equal(imported.status, 201);
+    const { trace } = await imported.json();
+    const saved = await (await jsonRequest(base, '/inference', { trace, searchSpace: simpleSearch })).json();
     assert.equal(saved.aiAvailable, false);
     const explain = () => jsonRequest(base, '/inference/explain', { id: saved.id });
     assert.equal((await explain()).status, 503);

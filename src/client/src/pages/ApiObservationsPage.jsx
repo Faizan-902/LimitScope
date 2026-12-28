@@ -1,3 +1,4 @@
+import { TrafficReport } from '../components/Reports.jsx';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api/client.js';
 import { EmptyState, Notice, PageHeader, SectionHeading } from '../components/Notice.jsx';
@@ -110,7 +111,7 @@ export default function ApiObservationsPage({
 
   async function openProfile(item) {
     const version = invalidatePreview();
-    setProfile(item); setProfileImports([]); setImportError('');
+    setFileText(''); setProfile(item); setProfileImports([]); setImportError('');
     try {
       const detail = await api.getApiProfile(item.id);
       if (previewVersion.current === version) { setProfile(detail); setProfileImports(detail.imports ?? []); }
@@ -146,7 +147,7 @@ export default function ApiObservationsPage({
       const saved = await api.createApiProfile({ name, baseUrl: baseUrl || null, notes: notes || null });
       if (accountVersion.current !== version) return;
       onProfileCreated?.(saved);
-      invalidatePreview(); setProfile(saved); setName(''); setBaseUrl(''); setNotes(''); setMessage('API profile registered. Its URL is descriptive metadata only.'); await loadProfiles();
+      invalidatePreview(); setFileText(''); setProfile(saved); setName(''); setBaseUrl(''); setNotes(''); setMessage('API profile registered. Its URL is descriptive metadata only.'); await loadProfiles();
     } catch (cause) {
       if (accountVersion.current !== version) return;
       if (cause?.status === 401 || cause?.code === 'UNAUTHORIZED') {
@@ -355,7 +356,32 @@ export default function ApiObservationsPage({
         {importError && <Notice tone="error" title="Observation request failed">{importError}</Notice>}
         {message && <Notice tone="success">{message}</Notice>}
         {profile ? <form className="form-panel" onSubmit={prepareImport}>
-          <div className="field-group"><label htmlFor="observation-file">CSV or JSON file · 256 KiB max · 1,544 KiB encoded request max</label><input id="observation-file" type="file" accept=".csv,.json,text/csv,application/json" onChange={readImportFile} /></div>
+          <details>
+            <summary>Record normal traffic in your JavaScript app</summary>
+            <p><a href="/limitscope-recorder.mjs" download>Download the recorder</a> and import it locally. Create one recorder per quota group. Capture the start time before an existing request and record its response afterwards.</p>
+            <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{`import { createRecorder } from './limitscope-recorder.mjs';
+const log = createRecorder();
+
+// Inside your existing request handler
+const start = Date.now();
+const response = await fetch(request);
+log.record(start, response);
+
+// After the batch, paste this as JSON
+const data = log.exportJSON();`}</pre>
+            <p>2xx counts as accepted and 429 as rejected. Other statuses require a boolean third argument. Check for “full” and start a new batch after exporting. The recorder never uploads data.</p>
+          </details>
+          <p className="field-hint">Use only authorized traffic. Remove credentials, personal data and payloads before preview. The entire input is sent to LimitScope for validation.</p>
+          <div className="field-group"><label htmlFor="observation-file">CSV or JSON file · 256 KiB max · 1,544 KiB encoded request max</label><input id="observation-file" key={profile.id} type="file" accept=".csv,.json,text/csv,application/json" onChange={readImportFile} /></div>
+          <div className="field-group"><label htmlFor="log-text">Paste or edit CSV or JSON observations</label>
+            <textarea id="log-text" rows={5} spellCheck={false} value={fileText} onChange={event => {
+              invalidatePreview();
+              setImportError('');
+              const value = event.target.value;
+              setFileText(value);
+              if (value.trim()) setFormat(/^[\[{]/.test(value.trimStart()) ? 'json' : 'csv');
+            }} />
+          </div>
           <div className="field-group"><label htmlFor="import-format">Format</label><select id="import-format" value={format} onChange={(event) => { invalidatePreview(); setFormat(event.target.value); }}><option value="csv">CSV</option><option value="json">JSON</option></select></div>
           <fieldset className="parameter-fieldset"><legend>Field and outcome mapping</legend><div className="form-grid">
             <div className="field-group"><label htmlFor="map-time">Timestamp field</label><input id="map-time" value={timeField} onChange={(event) => { invalidatePreview(); setTimeField(event.target.value); }} /></div>
@@ -368,6 +394,7 @@ export default function ApiObservationsPage({
           <button className="button button-primary" disabled={busy || !fileText}>{busy ? 'Validating…' : 'Preview and validate'}</button>
         </form> : <EmptyState title="Select a profile">Register an API or choose one from the list.</EmptyState>}
         {preview && <div className="page-stack import-preview"><SectionHeading title="Validated preview" detail={`${preview.records.length} observations · elapsed timestamps · approved rate-limit headers only`} />
+          <TrafficReport records={preview.records} />
           <div className="table-scroll"><table className="data-table"><caption className="sr-only">Validated observation records</caption><thead><tr><th scope="col">Request</th><th scope="col">Elapsed</th><th scope="col">HTTP status</th><th scope="col">Outcome</th><th scope="col">Rate-limit headers</th></tr></thead><tbody>{preview.records.slice(0, 100).map((row, index) => <tr key={`${row.requestId}-${index}`}><td><code>{row.requestId}</code></td><td>{row.timestampMs} ms</td><td>{row.status ?? '—'}</td><td>{row.accepted ? 'Accepted' : 'Rejected'}</td><td><code>{Object.entries(row.headers).map(([key, value]) => `${key}: ${value}`).join(' · ') || '—'}</code></td></tr>)}</tbody></table></div>
           <p className="field-hint">Showing up to 100 rows. Other headers and request/response payloads are discarded. HTTP status does not prove the rejection was caused by rate limiting.</p>
           {pendingImport && <button className="button button-primary" type="button" disabled={busy || profile?.id !== pendingImport.profileId} onClick={saveImport}>Confirm import and analyze trace</button>}

@@ -1,3 +1,4 @@
+import { FitReport, TrafficReport } from '../components/Reports.jsx';
 import { useCallback, useMemo, useState } from 'react';
 import { DeleteAnalysisButton } from '../components/DeleteAnalysisButton.jsx';
 import { api } from '../api/client.js';
@@ -124,6 +125,7 @@ export default function InferencePage({ user, onShowAuth, latestTrace, latestTra
       <form className="inference-form" onSubmit={runInference}>
         <section className="panel form-panel">
           <SectionHeading title="Observed evidence" detail="Only observable trace fields are sent to inference." />
+          {latestTraceSource && trace === latestTrace && trace?.observations?.length > 0 && <TrafficReport records={trace.observations} />}
           <TraceInput latestTrace={latestTrace} latestTraceLabel={latestTraceLabel} onChangeTrace={setTrace} />
         </section>
         <section className="panel form-panel">
@@ -156,6 +158,7 @@ export default function InferencePage({ user, onShowAuth, latestTrace, latestTra
           <p>Every tied-best candidate has the same mismatch count. Ordering in the table is for readability and does not indicate which one is the real limiter.</p>
           {latestInference.id && onDelete && <DeleteAnalysisButton key={latestInference.id} resource="inference" recordId={latestInference.id} label="inference" onDeleted={onDelete} />}
         </section>
+        <FitReport result={latestInference.result} />
         <AmbiguityReport result={latestInference.result} />
         {latestInference.aiAvailable && latestInference.id && <Explanation key={latestInference.id} id={latestInference.id} />}
         <section className="panel"><SectionHeading title="Candidate ranking" detail={`${latestInference.result.candidateCount} candidates · ${latestInference.result.candidateRequestEvaluations} candidate-request evaluations`} /><CandidateTable result={latestInference.result} /></section>

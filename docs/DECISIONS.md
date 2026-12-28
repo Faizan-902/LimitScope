@@ -29,3 +29,7 @@ The local CommonJS adapter satisfies fetch-blob 3's node-domexception import wit
 ## D07 Optional Groq explanations
 
 Setting the server secret `GROQ_API_KEY` enables an explicit explanation request after inference. The authenticated endpoint checks ownership and shares the expensive request budget. Only aggregate counts and best model names go to Groq. Explanations are temporary display text and never influence rankings, experiments or policy generation. Removing the key and redeploying disables the feature.
+
+## D08 Passive application integration
+
+Use the existing authenticated import, ownership and inference paths for external observations. A dependency-free JavaScript module records explicitly supplied response metadata in memory. Developers review and transfer sanitized JSON themselves. This avoids an ingestion credential, global HTTP interception and new outbound permissions. Browser header visibility depends on the upstream service's CORS policy.

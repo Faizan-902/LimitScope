@@ -89,6 +89,34 @@ Sign in, open **Simulation**, choose a model and workload, then select **Generat
 
 The response contains a saved run ID, its configuration, and an observable trace. For request and response schemas, see the [API documentation](docs/api.md).
 
+### Analyze authorized application traffic
+
+Use one profile per quota group. Keep different accounts, endpoints with independent limits and unrelated traffic separate. LimitScope never needs the upstream API key.
+
+- **Existing logs from any language.** In **API observations**, register a profile, then paste or upload sanitized CSV or JSON. For example, try `[{"timestamp":0,"status":200},{"timestamp":40,"status":429}]`. Use request start times in milliseconds or timezone-qualified ISO timestamps. Map custom fields and statuses, or provide a boolean `accepted` for each row. Strip credentials and private fields before preview because the entire file goes to the server.
+- **JavaScript applications.** Download the [recorder](src/client/public/limitscope-recorder.mjs) from the import form. Create one recorder per batch. The following illustrates where to instrument an existing call. Do not repeat the request for logging.
+
+```js
+import { createRecorder } from './limitscope-recorder.mjs';
+const batch = createRecorder();
+
+async function send(request) {
+  const start = Date.now();
+  const response = await fetch(request);
+  const outcome = batch.record(start, response);
+  if (outcome !== 'recorded') console.warn('Observation omitted', outcome);
+  return response;
+}
+
+// After outstanding calls finish, paste batch.exportJSON() into API observations.
+```
+
+The recorder captures relative starts, HTTP status, outcome and selected numeric rate-limit headers available to the application. It reads no body and sends nothing. It assumes 2xx accepted and 429 rejected. Pass a boolean third argument to override this for provider-specific semantics. Other statuses return `unclassified`. Network errors have no response. Missing observations, redirects and concurrent calls can distort agreement. Equal timestamps retain recording order.
+
+Export before 1,000 records, 256 KiB or 24 hours. On `full`, export the previous batch and record the omitted response in a new recorder without resending it. Manual imports allow 2,000 rows within the same byte and time bounds. Review the traffic chart, confirm the import, then run inference. Keep observations × candidates at or below 25,000. Compare best agreement per family and inspect ties before choosing a policy.
+
+**Explain with Groq** appears after inference when the server has a `GROQ_API_KEY`. Set it as a server-only secret and redeploy. Clicking sends aggregate counts and model names to Groq. The explanation cannot change the ranking. Reports remain available without AI.
+
 ## Safety and scope
 
 Use observations and active inspection only for systems you are authorized to test. Simulations and experiment selection run without contacting a target. Active inspection is a separate opt-in workflow, disabled by default; hosted mode requires a second explicit enablement flag. The implementation applies request budgets and destination checks, and its deployed behavior still needs staging verification.
