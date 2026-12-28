@@ -52,6 +52,18 @@ describe('LimitScope brand mark', () => {
 });
 
 describe('LimitScope dashboard', () => {
+  it('lets a guest explore a burst without submitting requests and go straight to imports', async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    const limit = screen.getByRole('slider', { name: /Requests allowed per second/ });
+    expect(screen.getByText('4 accepted')).toBeInTheDocument();
+    fireEvent.change(limit, { target: { value: '8' } });
+    expect(screen.getByText('8 accepted')).toBeInTheDocument();
+    expect(globalThis.fetch.mock.calls.some(([, options]) => options?.method === 'POST')).toBe(false);
+    await user.click(screen.getByRole('button', { name: 'Import API logs' }));
+    expect(await screen.findByText('Sign In Required to Register APIs')).toBeInTheDocument();
+  });
+
   it('moves focus to the new workspace and labels sign-in with a top-level heading', async () => {
     const user = userEvent.setup();
     render(<App />);
@@ -183,6 +195,7 @@ describe('LimitScope dashboard', () => {
     expect(await screen.findByText('Multiple models tie')).toBeInTheDocument();
     expect(screen.getByText('Multiple configurations tie')).toBeInTheDocument();
     expect(screen.getByText('1 identical prediction group')).toBeInTheDocument();
+    expect(screen.getByRole('region', { name: 'Inference results' })).toHaveFocus();
     expect(screen.getByText('Best agreement by model')).toBeInTheDocument();
     expect(screen.getAllByRole('meter').length).toBeGreaterThan(0);
     expect(screen.getAllByText('Best tie').length).toBe(3);
