@@ -190,6 +190,27 @@ describe('LimitScope dashboard', () => {
     expect(submitted.trace.observations).toHaveLength(3);
   });
 
+  it('only sends the saved ID on explicit explanation requests and clears stale text', async () => {
+    const user = userEvent.setup();
+    let body;
+    globalThis.fetch = fetchFor({
+      'POST /api/v1/inference/explain': async options => {
+        body = JSON.parse(options.body);
+        return jsonResponse({ explanation: 'Several configurations fit.' });
+      },
+    });
+    const page = result => <InferencePage user={{ id: 'u1' }} latestTrace={trace} latestInference={result} />;
+    const { rerender } = render(page(inferencePayload));
+    expect(screen.queryByText('Explain with Groq')).toBeNull();
+    rerender(page({ ...inferencePayload, aiAvailable: true }));
+    expect(body).toBeUndefined();
+    await user.click(screen.getByText('Explain with Groq'));
+    expect(await screen.findByText('Several configurations fit.')).toBeInTheDocument();
+    expect(body).toEqual({ id: inferencePayload.id });
+    rerender(page({ ...inferencePayload, aiAvailable: true, id: 'new' }));
+    expect(screen.queryByText('Several configurations fit.')).toBeNull();
+  });
+
   it('shows backend validation messages in the inference workspace', async () => {
     const user = userEvent.setup();
     globalThis.fetch = fetchFor({

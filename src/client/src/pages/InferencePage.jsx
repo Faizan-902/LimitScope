@@ -11,6 +11,34 @@ function compactPredictions(values = []) {
   return `${values.slice(0, 48).map((value) => value ? '1' : '0').join('')}… (${values.length})`;
 }
 
+function Explanation({ id }) {
+  const [loading, setLoading] = useState(false);
+  const [text, setText] = useState('');
+  const [error, setError] = useState('');
+
+  async function explain() {
+    setLoading(true);
+    setError('');
+    try {
+      const result = await api.explainInference(id);
+      setText(result.explanation);
+    } catch (failure) {
+      setError(failure.message);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  return <section className="panel">
+    <SectionHeading title="AI explanation" detail="Only model names and summary counts are shared with Groq when you click. AI can make mistakes." />
+    {!text && <button className="button button-primary" type="button" disabled={loading} onClick={explain}>
+      {loading ? 'Explaining…' : 'Explain with Groq'}
+    </button>}
+    <div role="status">{text && <p>{text}</p>}</div>
+    {error && <Notice tone="error" title="Explanation unavailable">{error}</Notice>}
+  </section>;
+}
+
 function CandidateTable({ result }) {
   const bestIds = new Set((result.bestCandidates ?? []).map((candidate) => candidate.candidateId));
   return (
@@ -129,6 +157,7 @@ export default function InferencePage({ user, onShowAuth, latestTrace, latestTra
           {latestInference.id && onDelete && <DeleteAnalysisButton key={latestInference.id} resource="inference" recordId={latestInference.id} label="inference" onDeleted={onDelete} />}
         </section>
         <AmbiguityReport result={latestInference.result} />
+        {latestInference.aiAvailable && latestInference.id && <Explanation key={latestInference.id} id={latestInference.id} />}
         <section className="panel"><SectionHeading title="Candidate ranking" detail={`${latestInference.result.candidateCount} candidates · ${latestInference.result.candidateRequestEvaluations} candidate-request evaluations`} /><CandidateTable result={latestInference.result} /></section>
       </div> : <section className="panel result-placeholder"><SectionHeading title="Inference result" detail="Candidate scores and ambiguity evidence will appear here." /><EmptyState title="No inference in this session">Choose an observable trace and a finite candidate grid to compare models.</EmptyState></section>}
     </div>

@@ -1,7 +1,7 @@
 import { isIP } from 'node:net';
 import { ApiError } from './errors.js';
 
-const EXPENSIVE_PATHS = new Set(['/simulations', '/inference', '/experiments', '/benchmarks']);
+const EXPENSIVE_PATHS = new Set(['/simulations', '/inference', '/inference/explain', '/experiments', '/benchmarks']);
 const EXPENSIVE_PROFILE_PATH = /^\/api-profiles\/[^/]+\/(imports|import-preview|policy|simulate-policy)$/;
 
 export function createFixedWindowLimiter({ maxRequests, windowMs, maxClients, now }) {

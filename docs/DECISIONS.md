@@ -25,3 +25,7 @@ Recorded on 2026-12-23 by the project maintainer’s documentation assistant. Th
 ## D06 Use native DOMException on supported Node versions
 
 The local CommonJS adapter satisfies fetch-blob 3's node-domexception import with the runtime constructor. Remove the file dependency when the transitive dependency no longer needs the polyfill. CI checks the lockfile link and pins external actions by commit.
+
+## D07 Optional Groq explanations
+
+Setting the server secret `GROQ_API_KEY` enables an explicit explanation request after inference. The authenticated endpoint checks ownership and shares the expensive request budget. Only aggregate counts and best model names go to Groq. Explanations are temporary display text and never influence rankings, experiments or policy generation. Removing the key and redeploying disables the feature.

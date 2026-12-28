@@ -1,3 +1,4 @@
+import { explainInference, groqEnabled } from '../groq.js';
 import { safeEvidenceText } from '../evidence.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { Router } from 'express';
@@ -464,7 +465,15 @@ export function createV1Router({ repository, benchmarkRunner = runBenchmarks, au
       evaluationCount: result.candidateRequestEvaluations,
       result,
     });
-    response.status(201).json({ ...stored, traceHash: fingerprint(request.body.trace), result });
+    response.status(201).json({ ...stored, traceHash: fingerprint(request.body.trace), result, aiAvailable: groqEnabled() });
+  });
+
+  router.post('/inference/explain', requireUser, async (request, response) => {
+    requireObject(request.body, 'body');
+    requireOnlyKeys(request.body, ['id'], 'body');
+    const record = await requireRepository(repository).getInference(validateId(request.body.id), request.user.id);
+    if (!record) throw new ResourceNotFoundError();
+    response.set('Cache-Control', 'no-store').json({ explanation: await explainInference(record.result) });
   });
 
   router.post('/experiments', requireUser, async (request, response) => {

@@ -125,6 +125,7 @@ export const api = Object.freeze({
 
   // Simulations, Inference & Experiments
   createSimulation: (body, options) => request('/simulations', { method: 'POST', body, ...options }),
+  explainInference: (id) => request('/inference/explain', { method: 'POST', body: { id } }),
   infer: (body, options) => request('/inference', { method: 'POST', body, ...options }),
   selectExperiment: (body, options) => request('/experiments', { method: 'POST', body, ...options }),
   runBenchmark: (options) => request('/benchmarks', { method: 'POST', body: {}, ...options }),

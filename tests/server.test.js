@@ -839,3 +839,41 @@ test('JSON imports accept a BOM and safe numeric header evidence while redacting
   assert.throws(() => normalizeImport(undefined, options), /required.*text/i);
   assert.throws(() => normalizeImport('', options), /required.*text/i);
 });
+
+test('Groq explanations require ownership and a key, share only aggregates and redact failures', async t => {
+  const repository = fixtureRepository();
+  const original = globalThis.fetch;
+  const previous = process.env.GROQ_API_KEY;
+  t.after(() => {
+    if (previous === undefined) delete process.env.GROQ_API_KEY;
+    else process.env.GROQ_API_KEY = previous;
+  });
+  delete process.env.GROQ_API_KEY;
+  let calls = 0;
+  let payload;
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (String(url).startsWith('http://127.0.0.1:')) return original(url, options);
+    calls++;
+    payload = JSON.parse(options.body);
+    if (calls > 1) return new Response('private provider details', { status: 429 });
+    return Response.json({ choices: [{ finish_reason: 'stop', message: { content: 'One fit.' } }] });
+  });
+  await withApi({ repository }, async base => {
+    const saved = await (await jsonRequest(base, '/inference', { trace: simpleTrace, searchSpace: simpleSearch })).json();
+    assert.equal(saved.aiAvailable, false);
+    const explain = () => jsonRequest(base, '/inference/explain', { id: saved.id });
+    assert.equal((await explain()).status, 503);
+    process.env.GROQ_API_KEY = 'fixture-key';
+    const record = repository.tables.inferences.get(saved.id);
+    record.userId = 'another-owner';
+    assert.equal((await explain()).status, 404);
+    assert.equal(calls, 0);
+    record.userId = 'user-1';
+    assert.deepEqual(await (await explain()).json(), { explanation: 'One fit.' });
+    assert.deepEqual(Object.keys(JSON.parse(payload.messages[1].content)).sort(),
+      ['bestConfigurations', 'bestModels', 'candidates', 'mismatchesPerBestConfiguration', 'observations']);
+    const failed = await explain();
+    assert.equal(failed.status, 503);
+    assert.doesNotMatch(await failed.text(), /private provider details|fixture-key/);
+  });
+});
