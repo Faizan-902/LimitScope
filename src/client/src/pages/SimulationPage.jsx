@@ -1,4 +1,3 @@
-import { useResultFocus } from '../components/useResultFocus.js';
 import { useState } from 'react';
 import { DeleteAnalysisButton } from '../components/DeleteAnalysisButton.jsx';
 import { api } from '../api/client.js';
@@ -19,7 +18,6 @@ function parseDraft(value) {
 }
 
 export default function SimulationPage({ user, onShowAuth, latestSimulation, onSimulationComplete, onUseTrace, onDelete }) {
-  const resultRef = useResultFocus(latestSimulation?.id);
   const [model, setModel] = useState('fixed-window');
   const [parameters, setParameters] = useState({ ...MODELS['fixed-window'].defaults });
   const [workloadType, setWorkloadType] = useState('sequential');
@@ -109,12 +107,12 @@ export default function SimulationPage({ user, onShowAuth, latestSimulation, onS
   return (
     <div className="page-stack">
       <PageHeader eyebrow="Workspace / simulation" title="Build a request trace." aside={<span className="limit-chip">API cap · 2,000 requests</span>}>
-        Start with the default settings to see which requests get through. All requests are simulated.
+        Choose a predefined limiter and a controlled workload. The virtual clock advances only through the timestamps you configure.
       </PageHeader>
 
       <div className="simulation-layout">
         <form className="panel form-panel" noValidate onSubmit={run}>
-          <SectionHeading title="Simulation setup" detail="1,000 milliseconds (ms) = 1 second." />
+          <SectionHeading title="Simulation setup" detail="All time values are virtual milliseconds." />
           <div className="field-group">
             <label htmlFor="simulation-model">Limiter model</label>
             <select id="simulation-model" value={model} onChange={(event) => chooseModel(event.target.value)}>
@@ -152,7 +150,6 @@ export default function SimulationPage({ user, onShowAuth, latestSimulation, onS
             </div>
           </fieldset>
 
-          <details><summary>Advanced settings for noisy data</summary>
           <fieldset className="parameter-fieldset noise-fieldset">
             <legend>Observation noise</legend>
             <label className="checkbox-row"><input type="checkbox" checked={noiseEnabled} onChange={(event) => setNoiseEnabled(event.target.checked)} /><span><strong>Corrupt a controlled share of outcomes</strong><small>Noise flips observations only; limiter behavior stays unchanged.</small></span></label>
@@ -160,13 +157,13 @@ export default function SimulationPage({ user, onShowAuth, latestSimulation, onS
               <div className="field-group"><label htmlFor="noise-rate">Noise rate (%)</label><input id="noise-rate" type="number" min="0" max="25" step="0.1" value={noiseRate} onChange={(event) => setNoiseRate(event.target.value)} /></div>
               <div className="field-group"><label htmlFor="noise-seed">Noise seed</label><input id="noise-seed" type="number" min="0" max="4294967295" step="1" value={noiseSeed} onChange={(event) => setNoiseSeed(event.target.value)} /></div>
             </div>}
-          </fieldset></details>
+          </fieldset>
 
           {(validation || error) && <Notice tone="error" title={validation ? 'Check the simulation settings' : 'Simulation failed'}>{validation || error}</Notice>}
           <div className="form-submit-row"><span className="field-hint">Results are saved by the API and returned with a record ID.</span><button className="button button-primary" type="submit" disabled={loading || (!user?.id && !onShowAuth)}>{!user?.id ? 'Sign in to generate trace' : loading ? 'Generating trace…' : 'Generate trace'}</button></div>
         </form>
 
-        <div className="simulation-results" ref={resultRef} tabIndex={-1} role="region" aria-label="Simulation results">
+        <div className="simulation-results">
           {trace ? <TracePanel trace={trace} recordId={latestSimulation.id} onUse={onUseTrace} /> : (
             <section className="panel result-placeholder"><SectionHeading title="Trace output" detail="Your observations will appear here." /><div className="placeholder-lines" aria-hidden="true"><span /><span /><span /><span /></div><p>Each request is evaluated at a virtual timestamp. No external system is contacted.</p></section>
           )}

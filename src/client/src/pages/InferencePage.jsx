@@ -1,4 +1,3 @@
-import { useResultFocus } from '../components/useResultFocus.js';
 import { FitReport, TrafficReport } from '../components/Reports.jsx';
 import { useCallback, useMemo, useState } from 'react';
 import { DeleteAnalysisButton } from '../components/DeleteAnalysisButton.jsx';
@@ -73,7 +72,7 @@ function AmbiguityReport({ result }) {
   const ambiguousModels = Object.entries(ambiguity.parameterAmbiguity ?? {}).filter(([, ambiguous]) => ambiguous).map(([model]) => MODELS[model]?.label ?? model);
   return (
     <section className="panel ambiguity-panel">
-      <SectionHeading title="What the trace can resolve" detail="Tied models matched the same number of requests. Their order does not indicate a winner." />
+      <SectionHeading title="What the trace can resolve" detail="Tie status is based on observation fit, not presentation order." />
       <div className="ambiguity-grid">
         <div className={`ambiguity-item ${ambiguity.modelAmbiguity ? 'ambiguity-present' : ''}`}><span>Model ambiguity</span><strong>{ambiguity.modelAmbiguity ? 'Multiple models tie' : 'No model tie'}</strong><p>{ambiguity.modelAmbiguity ? `Best set includes ${ambiguity.bestModels?.map((model) => MODELS[model]?.label ?? model).join(', ')}.` : 'One model appears among the best-scoring candidates.'}</p></div>
         <div className={`ambiguity-item ${ambiguousModels.length ? 'ambiguity-present' : ''}`}><span>Parameter ambiguity</span><strong>{ambiguousModels.length ? 'Multiple configurations tie' : 'No parameter tie in best models'}</strong><p>{ambiguousModels.length ? ambiguousModels.join(', ') : 'Each best model has one tied-best configuration.'}</p></div>
@@ -84,7 +83,6 @@ function AmbiguityReport({ result }) {
 }
 
 export default function InferencePage({ user, onShowAuth, latestTrace, latestTraceLabel, latestTraceSource, latestInference, onInferenceComplete, onNavigateToPolicy, onDelete }) {
-  const resultRef = useResultFocus(latestInference?.id);
   const [trace, setTrace] = useState(latestTrace ?? null);
   const [gridDraft, setGridDraft] = useState(null);
   const [gridError, setGridError] = useState('');
@@ -122,7 +120,7 @@ export default function InferencePage({ user, onShowAuth, latestTrace, latestTra
   return (
     <div className="page-stack">
       <PageHeader eyebrow="Workspace / inference" title="Compare competing explanations." aside={<span className="limit-chip">Finite search · 100 candidates max</span>}>
-        Choose a simulation or imported log. Run inference to see which rate limits best match the accepted and rejected requests.
+        Fit each supplied candidate to the observed accept/reject sequence. A strong fit is evidence within this grid, not proof of the real implementation.
       </PageHeader>
       <form className="inference-form" onSubmit={runInference}>
         <section className="panel form-panel">
@@ -131,7 +129,7 @@ export default function InferencePage({ user, onShowAuth, latestTrace, latestTra
           <TraceInput latestTrace={latestTrace} latestTraceLabel={latestTraceLabel} onChangeTrace={setTrace} />
         </section>
         <section className="panel form-panel">
-          <SectionHeading title="Candidate configurations" detail="Try the defaults first. Each combination of settings counts as one candidate." />
+          <SectionHeading title="Candidate configurations" detail="The engine evaluates every valid combination in this finite grid." />
           <SearchSpaceEditor onChange={handleGridChange} />
           {gridDraft && <p className={`work-estimate ${workEstimate > 25_000 ? 'work-estimate-error' : ''}`} aria-live="polite">{gridDraft.candidateCount} candidates × {trace?.observations?.length ?? '—'} observations = {workEstimate ?? '—'} evaluations</p>}
           {gridError && <p className="field-error" role="alert">{gridError}</p>}
@@ -141,7 +139,7 @@ export default function InferencePage({ user, onShowAuth, latestTrace, latestTra
         </section>
       </form>
 
-      {latestInference ? <div className="page-stack result-stack" ref={resultRef} tabIndex={-1} role="region" aria-label="Inference results">
+      {latestInference ? <div className="page-stack result-stack">
         <section className="panel inference-summary-panel">
           <div className="inference-summary-title">
             <div>

@@ -275,16 +275,17 @@ export default function ApiObservationsPage({
   }
 
   return <div className="page-stack">
-    <PageHeader eyebrow="Workspace / API observations" title="Import API request logs." aside={<span className="limit-chip">No endpoint requests</span>}>
-      Choose or create a profile, then add authorized CSV or JSON data. You only need a name to get started.
+    <PageHeader eyebrow="Workspace / API observations" title="Bring evidence. Not traffic." aside={<span className="limit-chip">No endpoint requests</span>}>
+      Register API metadata, then import request observations you are authorized to inspect. Passive imports never contact registered URLs.
     </PageHeader>
+    <Notice tone="info" title="Metadata and Active Inspection Separation">A base URL is stored as descriptive metadata for passive observation imports and client-policy design. For active header inspection, use the Inspect API workspace where authorized one-shot probing is performed under strict outbound request limits.</Notice>
     <div className="api-registry-layout">
       <section className="panel form-panel">
-        <SectionHeading title="Registered APIs" detail="Select a profile to view saved imports or add logs." />
+        <SectionHeading title="Registered APIs" detail="Saved profiles on this local instance." />
         {user === null && (
           <div style={{ marginBottom: '16px' }}>
             <Notice tone="info" title="Sign In Required to Register APIs">
-              <div>API profiles and telemetry are privately isolated to your user account. Sign in to save and analyze logs.</div>
+              <div>API profiles and telemetry are privately isolated to your user account. Please sign in or create an account to register APIs and import request observations.</div>
               {(onShowAuth || onNavigate) && (
                 <div style={{ marginTop: '10px' }}>
                   <button
@@ -382,14 +383,13 @@ const data = log.exportJSON();`}</pre>
             }} />
           </div>
           <div className="field-group"><label htmlFor="import-format">Format</label><select id="import-format" value={format} onChange={(event) => { invalidatePreview(); setFormat(event.target.value); }}><option value="csv">CSV</option><option value="json">JSON</option></select></div>
-          <details className="mapping-options"><summary>Customize column names and status codes</summary>
           <fieldset className="parameter-fieldset"><legend>Field and outcome mapping</legend><div className="form-grid">
             <div className="field-group"><label htmlFor="map-time">Timestamp field</label><input id="map-time" value={timeField} onChange={(event) => { invalidatePreview(); setTimeField(event.target.value); }} /></div>
             <div className="field-group"><label htmlFor="map-status">HTTP status field</label><input id="map-status" value={statusField} onChange={(event) => { invalidatePreview(); setStatusField(event.target.value); }} /></div>
             <div className="field-group"><label htmlFor="map-outcome">Explicit outcome field</label><input id="map-outcome" value={outcomeField} onChange={(event) => { invalidatePreview(); setOutcomeField(event.target.value); }} /></div>
             <div className="field-group"><label htmlFor="map-accepted">Accepted status codes</label><input id="map-accepted" value={acceptedCodes} onChange={(event) => { invalidatePreview(); setAcceptedCodes(event.target.value); }} /></div>
             <div className="field-group"><label htmlFor="map-rejected">Rejected status codes</label><input id="map-rejected" value={rejectedCodes} onChange={(event) => { invalidatePreview(); setRejectedCodes(event.target.value); }} /></div>
-          </div></fieldset></details>
+          </div></fieldset>
           <p className="field-hint">Required columns: timestamp and either accepted (true/false) or status (default accepted: 200, 201, 202, 204; rejected: 429). ISO 8601 must include a timezone. Numeric timestamps are milliseconds.</p>
           <button className="button button-primary" disabled={busy || !fileText}>{busy ? 'Validating…' : 'Preview and validate'}</button>
         </form> : <EmptyState title="Select a profile">Register an API or choose one from the list.</EmptyState>}
