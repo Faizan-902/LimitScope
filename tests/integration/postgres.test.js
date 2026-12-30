@@ -356,7 +356,8 @@ integration('concurrent account creation respects the global user cap', async (t
   } finally {
     await prisma?.$disconnect();
     try {
-      await client.query('ROLLBACK');
+      // Successful migrations have already committed. Recover only an open or failed transaction.
+      if (['T', 'E'].includes(client.getTransactionStatus())) await client.query('ROLLBACK');
       await client.query('SET search_path TO public');
       await client.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
     } finally {
