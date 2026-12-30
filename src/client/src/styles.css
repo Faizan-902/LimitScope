@@ -53,7 +53,7 @@ code, .mono-text { font-family: var(--mono); }
 .skip-link:focus { transform: translateY(0); }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; clip-path: inset(50%); }
 
-.app-shell { min-height: 100vh; width: 100%; overflow-x: hidden; }
+.app-shell { min-height: 100vh; width: 100%; overflow-x: clip; }
 .sidebar { position: fixed; inset: 0 auto 0 0; z-index: 10; display: flex; width: 226px; flex-direction: column; padding: 25px 16px 18px; background: var(--nav); color: #f4f8f6; }
 .brand-lockup { display: flex; align-items: center; gap: 12px; padding: 0 8px 25px; border-bottom: 1px solid rgb(255 255 255 / 16%); }
 .primary-nav { padding-top: 20px; }
@@ -1775,7 +1775,7 @@ code, .mono-text { font-family: var(--mono); }
   .topbar { min-height: 48px; padding-inline: 16px; }
   .workspace-content { min-height: calc(100vh - 160px); padding: 22px 16px 36px; min-width: 0; }
   .simulation-layout { grid-template-columns: 1fr; }
-  .simulation-results { grid-row: 1; }
+  .simulation-results:not(:has(.result-placeholder)) { grid-row: 1; }
   .benchmark-layout { grid-template-columns: 1fr; }
   .overview-columns { grid-template-columns: 1fr; }
   .api-registry-layout { grid-template-columns: minmax(0, 1fr); }

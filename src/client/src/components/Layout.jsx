@@ -33,10 +33,23 @@ const PAGE_META = {
 
 export function Layout({ page, onNavigate, connection, user, onShowAuth, children }) {
   const previousPage = useRef(page);
+  const nav = useRef(null);
+  useEffect(() => {
+    // A shortcut or browser history change can select a tab outside the visible strip.
+    const strip = nav.current;
+    const active = strip.querySelector('[aria-current="page"]');
+    if (!active || strip.scrollWidth <= strip.clientWidth) return;
+    const tab = active.getBoundingClientRect();
+    const bounds = strip.getBoundingClientRect();
+    if (tab.left < bounds.left || tab.right > bounds.right) {
+      strip.scrollLeft += tab.left - bounds.left - (bounds.width - tab.width) / 2;
+    }
+  }, [page]);
   useEffect(() => {
     if (previousPage.current === page) return;
     previousPage.current = page;
-    document.getElementById('main-content')?.focus();
+    document.getElementById('main-content')?.focus({ preventScroll: true });
+    document.documentElement.scrollTop = 0;
   }, [page]);
   const [group, title] = PAGE_META[page] ?? ['Workspace', 'Not Found'];
   const primaryItems = NAV_ITEMS.filter((i) => i.section === 'primary');
@@ -63,7 +76,7 @@ export function Layout({ page, onNavigate, connection, user, onShowAuth, childre
             : page !== 'auth' ? <button type="button" className="btn-signin-topbar" onClick={onShowAuth}>Sign In <span aria-hidden="true">↗</span></button> : null}
         </div>
         </div>
-        <nav className="primary-nav" aria-label="Main navigation">
+        <nav ref={nav} className="primary-nav" aria-label="Main navigation">
           {primaryItems.map((item) => (
             <button
               className={`nav-link ${page === item.id ? 'is-active' : ''}`}
