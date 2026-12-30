@@ -1,3 +1,4 @@
+import { ThemeToggle } from './ThemeToggle.jsx';
 import { useEffect, useRef } from 'react';
 import { BrandLogo } from './BrandLogo.jsx';
 
@@ -57,6 +58,7 @@ export function Layout({ page, onNavigate, connection, user, onShowAuth, childre
             <span>{connection.state === 'checking' ? 'Checking API' : connection.state === 'online' ? 'API connected' : 'API unavailable'}</span>
             {connection.state === 'offline' && <button type="button" onClick={connection.retry}>Retry</button>}
           </div>
+          <ThemeToggle />
           {user ? <button type="button" className="user-btn" onClick={() => onNavigate('account')} title="Account Settings"><span className="user-avatar-circle">{user.email[0].toUpperCase()}</span><span className="user-email-text">{user.email}</span></button>
             : page !== 'auth' ? <button type="button" className="btn-signin-topbar" onClick={onShowAuth}>Sign In <span aria-hidden="true">↗</span></button> : null}
         </div>
