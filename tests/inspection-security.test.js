@@ -421,7 +421,11 @@ test('SSRF Protection: Rejects private, loopback, link-local, and cloud metadata
   assert.equal(isDisallowedIp('2606:4700:4700::1111'), false);
 });
 
-test('outbound request timeout settles even when transport emits no error', async () => {
+test('outbound request timeout settles even when transport emits no error', async (t) => {
+  // Keep the full timeout for the transport even if CI pauses during mock DNS.
+  // The real setTimeout still fires. DNS expiry is tested separately below.
+  const start = Date.now();
+  t.mock.method(Date, 'now', () => start);
   let request;
   const requestImpl = () => {
     request = new EventEmitter();
