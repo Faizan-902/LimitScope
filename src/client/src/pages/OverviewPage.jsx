@@ -1,3 +1,4 @@
+import { DeleteProfileButton } from '../components/DeleteProfileButton.jsx';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api/client.js';
 import { MODELS, MODEL_KEYS, formatPercent } from '../data/models.js';
@@ -76,12 +77,26 @@ export default function OverviewPage({
   latestSimulation,
   latestInference,
   onSelectProfile,
+  onProfileDeleted,
 }) {
   const [history, setHistory] = useState([]);
   const [historyState, setHistoryState] = useState('loading');
   const [historyError, setHistoryError] = useState('');
   const historyVersion = useRef(0);
   const userId = user?.id ?? null;
+
+  const [deletion, setDeletion] = useState(null);
+
+  async function deleteProfile(id) {
+    setDeletion({ userId, pending: true });
+    try {
+      await api.deleteApiProfile(id);
+      onProfileDeleted(id);
+      setDeletion({ userId, message: 'API profile deleted successfully.' });
+    } catch (error) {
+      setDeletion({ userId, error: error.message });
+    }
+  }
 
   const loadHistory = useCallback(async () => {
     const version = ++historyVersion.current;
@@ -245,6 +260,8 @@ export default function OverviewPage({
             }
           />
 
+          {deletion?.userId === userId && deletion.error && <Notice tone="error" title="Could not delete profile">{deletion.error}</Notice>}
+          {deletion?.userId === userId && deletion.message && <Notice tone="success">{deletion.message}</Notice>}
           {profiles.length === 0 ? (
             <EmptyState title="No API profiles registered yet">
               Register an API to inspect reported rate limits, import trace telemetry, and generate client pacing policies.
@@ -289,6 +306,7 @@ export default function OverviewPage({
                     >
                       History
                     </button>
+                    <DeleteProfileButton profile={p} disabled={deletion?.pending} onConfirm={deleteProfile} />
                   </div>
                 </div>
               ))}

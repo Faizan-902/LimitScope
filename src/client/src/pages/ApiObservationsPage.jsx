@@ -1,3 +1,4 @@
+import { DeleteProfileButton } from '../components/DeleteProfileButton.jsx';
 import { TrafficReport } from '../components/Reports.jsx';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api/client.js';
@@ -161,7 +162,6 @@ export default function ApiObservationsPage({
   }
 
   async function handleDeleteProfile(id) {
-    if (typeof window !== 'undefined' && !window.confirm('Delete this API profile and its associated telemetry?')) return;
     setBusy(true); setRegisterError('');
     setDeleting(true);
     const version = accountVersion.current;
@@ -169,11 +169,16 @@ export default function ApiObservationsPage({
       await api.deleteApiProfile(id);
       onProfileDeleted?.(id);
       if (accountVersion.current !== version) return;
-      setProfile(null);
-      invalidatePreview();
-      setProfileImports([]);
+      listVersion.current += 1;
+      setProfiles(current => current.filter(item => item.id !== id));
+      if (profile?.id === id) {
+        setProfile(null);
+        invalidatePreview();
+        setProfileImports([]);
+        setFileText('');
+        setImportError('');
+      }
       setMessage('API profile deleted successfully.');
-      await loadProfiles();
     } catch (cause) {
       if (accountVersion.current !== version) return;
       if (cause?.status === 401 || cause?.code === 'UNAUTHORIZED') {
@@ -300,7 +305,22 @@ export default function ApiObservationsPage({
             </Notice>
           </div>
         )}
-        {!profiles.length ? <EmptyState title="No API profiles yet">Add a profile to organize an authorized observation import.</EmptyState> : <div className="profile-list">{profiles.map((item) => <button className={`profile-row ${profile?.id === item.id ? 'profile-row-active' : ''}`} key={item.id} disabled={deleting} onClick={() => openProfile(item)} type="button"><strong>{item.name}</strong><span>{item.base_url || 'No base URL'}</span><small>{new Date(item.created_at).toLocaleString()}</small></button>)}</div>}
+        {message && <Notice tone="success">{message}</Notice>}
+        {!profiles.length ? <EmptyState title="No API profiles yet">Add a profile to organize an authorized observation import.</EmptyState> : (
+          <div className="profile-list">
+            {profiles.map(item => (
+              <div className="profile-entry" key={item.id}>
+                <button className={`profile-row ${profile?.id === item.id ? 'profile-row-active' : ''}`}
+                  disabled={deleting} onClick={() => openProfile(item)} type="button">
+                  <strong>{item.name}</strong>
+                  <span>{item.base_url || 'No base URL'}</span>
+                  <small>{new Date(item.created_at).toLocaleString()}</small>
+                </button>
+                <DeleteProfileButton profile={item} selected={profile?.id === item.id} disabled={busy} onConfirm={handleDeleteProfile} />
+              </div>
+            ))}
+          </div>
+        )}
         {profileImports.length > 0 && <div className="profile-imports">
           <h3>Saved imports</h3>
           {profileImports.map((saved) => (
@@ -342,19 +362,8 @@ export default function ApiObservationsPage({
         <SectionHeading
           title="Import observations"
           detail={profile ? `For ${profile.name}` : 'Choose or register an API profile first.'}
-          action={profile && (
-            <button
-              type="button"
-              className="btn-danger btn-sm"
-              onClick={() => handleDeleteProfile(profile.id)}
-              disabled={busy}
-            >
-              Delete Profile
-            </button>
-          )}
         />
         {importError && <Notice tone="error" title="Observation request failed">{importError}</Notice>}
-        {message && <Notice tone="success">{message}</Notice>}
         {profile ? <form className="form-panel" onSubmit={prepareImport}>
           <details>
             <summary>Record normal traffic in your JavaScript app</summary>

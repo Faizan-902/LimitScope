@@ -445,6 +445,7 @@ export default function App({ initialPage = 'overview' }) {
   } else {
     view = (
       <OverviewPage
+        onProfileDeleted={handleProfileDeleted}
         onNavigate={navigate}
         connection={connection}
         user={user}

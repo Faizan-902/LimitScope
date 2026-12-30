@@ -392,3 +392,49 @@ it('uses a newly generated simulation after analyzing an imported trace', async 
   expect(await screen.findByText('Latest simulation trace')).toBeInTheDocument();
   expect(screen.queryByText('Imported observations')).not.toBeInTheDocument();
 });
+
+it('confirms deletion by name on Overview and keeps the profile if cancelled or refused', async () => {
+  const defaults = globalThis.fetch;
+  const remove = vi.fn().mockResolvedValueOnce({
+    ok: false, status: 403, json: async () => ({ error: { message: 'Deletion denied' } }),
+  }).mockResolvedValueOnce(response({ success: true }));
+  globalThis.fetch = vi.fn(async (url, options) => {
+    if (url.endsWith('/auth/me')) return response({ authenticated: true, user: { id: 'owner', email: 'owner@example.test' } });
+    if (url.endsWith('/api-profiles')) return response({ items: profiles });
+    if (options?.method === 'DELETE') return remove(url);
+    return defaults(url, options);
+  });
+  const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValue(true);
+  const user = userEvent.setup();
+  render(<App />);
+  const button = await screen.findByRole('button', { name: 'Delete', description: 'API Alpha' });
+  await user.click(button);
+  expect(confirm).toHaveBeenCalledWith(expect.stringMatching(/API Alpha[\s\S]*cannot be undone/));
+  expect(remove).not.toHaveBeenCalled();
+  await user.click(button);
+  expect(await screen.findByText('Deletion denied')).toBeInTheDocument();
+  await user.click(button);
+  expect(await screen.findByText('API profile deleted successfully.')).toBeInTheDocument();
+  expect(remove).toHaveBeenLastCalledWith('/api/v1/api-profiles/a');
+  expect(screen.queryByText('API Alpha')).toBeNull();
+  expect(screen.getByRole('button', { name: 'Delete', description: 'API Beta' })).toBeEnabled();
+});
+
+it('deleting a different profile preserves the selected profile and its draft', async () => {
+  const user = userEvent.setup();
+  vi.spyOn(window, 'confirm').mockReturnValue(true);
+  globalThis.fetch = vi.fn(async (url, options) => {
+    if (url.endsWith('/api-profiles')) return response({ items: profiles });
+    if (options?.method === 'DELETE') return response({ success: true });
+    return response(profiles[0]);
+  });
+  render(<ApiObservationsPage user={{ id: 'owner' }} />);
+  await user.click(await screen.findByRole('button', { name: /API Alpha/ }));
+  const draft = screen.getByLabelText(/Paste or edit/);
+  await user.type(draft, 'timestamp,status');
+  await user.click(screen.getByRole('button', { name: 'Delete', description: 'API Beta' }));
+  await screen.findByText('API profile deleted successfully.');
+  expect(screen.queryByText('API Beta')).toBeNull();
+  expect(draft).toHaveValue('timestamp,status');
+  expect(screen.getByText('For API Alpha')).toBeInTheDocument();
+});

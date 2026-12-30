@@ -407,3 +407,9 @@ input::placeholder, textarea::placeholder { color: #858b87; }
 @media (max-width: 860px) {
   [data-theme="light"] .hero-scene::after { background: linear-gradient(0deg, var(--canvas) 0 39%, transparent 67%); }
 }
+
+.profile-entry { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: center; }
+.profile-entry .profile-row { border-radius: var(--radius-sm); }
+.profile-actions-strip { flex-wrap: wrap; }
+.delete-profile { background: transparent; border: 1px solid var(--line-strong); color: var(--red); cursor: pointer; }
+.delete-profile:hover:not(:disabled) { background: var(--red-soft); border-color: currentColor; }
